@@ -1,0 +1,99 @@
+{
+  "project": "示例：USB-C 5V 输入嵌入式板卡电源树（SoC + 外设 + 模拟）",
+  "ambient_c": 40.0,
+  "sources": [
+    {
+      "id": "USB_C",
+      "name": "USB-C 5V 适配器",
+      "v_nom": 5.0,
+      "v_min": 4.75,
+      "v_max": 5.25,
+      "i_max": 3.0
+    }
+  ],
+  "stages": [
+    {
+      "id": "U2",
+      "name": "Buck 5V→1V2 (SoC Core)",
+      "type": "buck",
+      "input": "USB_C",
+      "output": "1V2",
+      "v_out": 1.2,
+      "v_in_min": 4.5,
+      "v_in_max": 5.5,
+      "i_max": 6.0,
+      "efficiency": {"light": 0.86, "nom": 0.90, "peak": 0.88},
+      "iq_ma": 0.05,
+      "rth_ja": 40.0,
+      "tj_max": 125.0,
+      "sequence_order": 1,
+      "soft_start_ms": 1.0,
+      "loads": [
+        {
+          "name": "SoC Core",
+          "i_avg": 1.8,
+          "i_peak": 3.2,
+          "i_sleep": 0.02,
+          "duty": 0.5,
+          "di_dt_a_us": 5.0
+        }
+      ]
+    },
+    {
+      "id": "U1",
+      "name": "Buck 5V→3V3 (IO/外设)",
+      "type": "buck",
+      "input": "USB_C",
+      "output": "3V3",
+      "v_out": 3.3,
+      "v_in_min": 4.5,
+      "v_in_max": 5.5,
+      "i_max": 3.0,
+      "efficiency": {"light": 0.88, "nom": 0.92, "peak": 0.90},
+      "iq_ma": 0.04,
+      "rth_ja": 45.0,
+      "tj_max": 125.0,
+      "sequence_order": 2,
+      "enable_after": ["U2"],
+      "soft_start_ms": 1.0,
+      "loads": [
+        {
+          "name": "3V3 外设/IO",
+          "i_avg": 0.35,
+          "i_peak": 0.55,
+          "i_sleep": 0.01,
+          "duty": 0.7,
+          "di_dt_a_us": 0.5
+        }
+      ]
+    },
+    {
+      "id": "U3",
+      "name": "LDO 3V3→1V8 (模拟/传感器)",
+      "type": "ldo",
+      "input": "3V3",
+      "output": "1V8",
+      "v_out": 1.8,
+      "v_in_min": 3.2,
+      "v_in_max": 3.4,
+      "i_max": 0.5,
+      "efficiency": {"light": 0.53, "nom": 0.55, "peak": 0.55},
+      "iq_ma": 0.03,
+      "rth_ja": 80.0,
+      "tj_max": 125.0,
+      "sequence_order": 3,
+      "enable_after": ["U1"],
+      "soft_start_ms": 2.0,
+      "loads": [
+        {
+          "name": "1V8 模拟/传感器",
+          "i_avg": 0.12,
+          "i_peak": 0.18,
+          "i_sleep": 0.005,
+          "duty": 0.6,
+          "di_dt_a_us": 0.05
+        }
+      ]
+    }
+  ]
+}

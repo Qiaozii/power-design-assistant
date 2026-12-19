@@ -1,0 +1,94 @@
+{
+  "rail": "VDD_CORE_0V9",
+  "v_nom": 0.9,
+  "i_load_max": 8.0,
+  "i_step": 4.0,
+  "step_rise_ns": 500,
+  "ripple_budget_mv": 18,
+  "transient_budget_mv": 45,
+  "vrm": {
+    "r_mohm": 1.2,
+    "l_nh": 80,
+    "bw_khz": 50
+  },
+  "capacitors": [
+    {
+      "name": "470uF 聚合物 bulk",
+      "c_uf": 470,
+      "esr_mohm": 8.0,
+      "esl_nh": 3.0,
+      "mount_nh": 0.0,
+      "derate_pct": 10,
+      "count": 2
+    },
+    {
+      "name": "47uF 0805 X5R",
+      "c_uf": 47,
+      "esr_mohm": 3.0,
+      "esl_nh": 0.8,
+      "mount_nh": 0.5,
+      "derate_pct": 35,
+      "count": 4
+    },
+    {
+      "name": "10uF 0603 X5R",
+      "c_uf": 10,
+      "esr_mohm": 3.0,
+      "esl_nh": 0.5,
+      "mount_nh": 0.3,
+      "derate_pct": 30,
+      "count": 8
+    },
+    {
+      "name": "100nF 0201 C0G",
+      "c_uf": 0.1,
+      "esr_mohm": 30.0,
+      "esl_nh": 0.3,
+      "mount_nh": 0.15,
+      "derate_pct": 5,
+      "count": 10
+    }
+  ],
+  "candidates": [
+    {
+      "name": "22uF 0402 X5R",
+      "c_uf": 22,
+      "esr_mohm": 4.0,
+      "esl_nh": 0.4,
+      "mount_nh": 0.2,
+      "derate_pct": 35,
+      "count": 1,
+      "max_add": 16
+    },
+    {
+      "name": "1uF 0201 X5R",
+      "c_uf": 1.0,
+      "esr_mohm": 12.0,
+      "esl_nh": 0.25,
+      "mount_nh": 0.15,
+      "derate_pct": 20,
+      "count": 1,
+      "max_add": 12
+    },
+    {
+      "name": "220uF 钽/聚合物",
+      "c_uf": 220,
+      "esr_mohm": 15.0,
+      "esl_nh": 2.5,
+      "mount_nh": 0.0,
+      "derate_pct": 10,
+      "count": 1,
+      "max_add": 4
+    }
+  ],
+  "sweep": {
+    "f_min_hz": 1000,
+    "f_max_hz": 1000000000,
+    "points_per_decade": 40
+  },
+  "eval_band_hz": [1000, 100000000],
+  "step_response": {
+    "span_us": 100,
+    "fft_points": 32768
+  }
+}
