@@ -1,0 +1,12 @@
+{
+  "topology": "ibb",
+  "vin": 2.7,
+  "vout": 10,
+  "iout": 0.1,
+  "fsw": 1250,
+  "diode_vf": 0.5,
+  "eff": 1,
+  "l_uh": 4.7,
+  "esr_mohm": 5,
+  "ripple_mv": 10
+}

@@ -11,7 +11,7 @@
   python loop_analysis.py --mode current --topology boost --vin 3.7 --vout 12 --iout 1 \
       --fsw 500 --l 22e-6 --cout 100e-6 --esr 5e-3 --vref 0.8 --gm-ps 2 --gm-ea 300e-6 --fc 2 --pm 60
 
-仅依赖 Python 3 标准库。退出码: 0 = 无 FAIL；1 = 存在 FAIL；2 = 输入错误。
+仅依赖 Python 3 标准库。退出码: 0 = 无 FAIL；1 = FAIL 或数据校验错误；2 = 用法错误或异常。
 """
 from __future__ import annotations
 
@@ -97,28 +97,21 @@ def analyze_bode(fs: list[float], gains_db: list[float], phases: list[float]) ->
     n = len(fs)
     fc = pm = float("nan")
     gm = float("inf")
-    ic = -1
+    crossings = []
     for i in range(1, n):
-        if gains_db[i - 1] > 0 >= gains_db[i]:
-            k = gains_db[i - 1] / (gains_db[i - 1] - gains_db[i])
-            lf = math.log10(fs[i - 1]) + k * (math.log10(fs[i]) - math.log10(fs[i - 1]))
-            fc = 10 ** lf
-            ph = phases[i - 1] + k * (phases[i] - phases[i - 1])
-            pm = ph + 180.0
-            ic = i
-            break
-    if ic > 0:
-        crossed = False
-        for i in range(ic, n):
-            if phases[i - 1] > -180.0 >= phases[i]:
-                k = (phases[i - 1] + 180.0) / (phases[i - 1] - phases[i])
-                g = gains_db[i - 1] + k * (gains_db[i] - gains_db[i - 1])
-                gm = -g
-                crossed = True
-                break
-        if not crossed:
-            gm = float("inf")
-    return {"fc": fc, "pm": pm, "gm": gm}
+        ga, gb = gains_db[i-1:i+1]
+        a, b = phases[i-1:i+1]
+        if (ga > 0 >= gb) or (ga < 0 <= gb):
+            k = ga / (ga - gb)
+            f = fs[i-1] * (fs[i] / fs[i-1]) ** k
+            crossings.append((f, 180 + a + k * (b - a)))
+        if (a > -180 >= b) or (a < -180 <= b):
+            k = (-180 - a) / (b - a)
+            gm = min(gm, -(ga + k * (gb - ga)))
+    if crossings:
+        fc, pm = min(crossings, key=lambda x: x[1])
+    return {"fc": fc, "pm": pm, "gm": gm, "crossings": len(crossings),
+            "fc_high": max((f for f, _ in crossings), default=fc)}
 
 
 def bode_eval(T: Callable[[float], complex], f0: float = 1.0, f1: float = 1e8, ppd: int = 80) -> dict:
@@ -184,15 +177,15 @@ def voltage_mode_buck(cfg: dict) -> dict:
     fc_target_khz = cfg.get("fc")
     pm_target = float(cget(cfg, "pm", 60.0))
     fc_target = float(fc_target_khz) * 1e3 if fc_target_khz else fsw / 10.0
-    kfb = vref / vout
     rtop = rbot * (vout / vref - 1.0)
     checks: list[dict] = []
 
     def H_ps(f: float, vin_: float = vin, iout_: float = iout) -> complex:
         s = 1j * TAU * f
         R = vout / iout_
-        gvd = vin_ * (1 + s * esr * C) / (1 + s * (L / R + esr * C) + s * s * L * C)
-        return gvd * (1.0 / vramp) * kfb
+        gvd = vin_ * (1 + s * esr * C) / (1 + s * (L / R + esr * C) + s * s * L * C * (1 + esr / R))
+        # 运放反相输入，输出经 Zin 进入虚地。Ri 已是 Rtop，不能再乘一次分压比。
+        return gvd / vramp
 
     # K 因子设计
     wc = TAU * fc_target
@@ -240,18 +233,22 @@ def voltage_mode_buck(cfg: dict) -> dict:
     vin_max = float(cget(cfg, "vin_max", vin))
     load_min = float(cget(cfg, "load_min", 0.1 * iout))
     vin_pts = sorted(set([max(vin_min, 1e-6), vin, vin_max]))
-    load_pts = sorted(set([max(load_min, 1e-6), 0.5 * iout, iout]))
+    load_pts = sorted(set([max(load_min, 1e-6), max(load_min, 0.5 * iout), iout]))
     corners = []
     for v_ in vin_pts:
         for i_ in load_pts:
             if v_ <= vout:
                 continue
             r = bode_eval(lambda f, v_=v_, i_=i_: T_nom(f, v_, i_))
-            corners.append({"vin": v_, "iout": i_, "fc": r["fc"], "pm": r["pm"], "gm": r["gm"]})
+            corners.append({"vin": v_, "iout": i_, "fc": r["fc"], "pm": r["pm"], "gm": r["gm"], "crossings": r["crossings"], "fc_high": r["fc_high"]})
     cors = [c for c in corners if math.isfinite(c["pm"]) and math.isfinite(c["fc"])]
     worst_pm = min((c["pm"] for c in cors), default=float("nan"))
     worst_gm = min((c["gm"] for c in corners if math.isfinite(c["gm"]) or c["gm"] == float("inf")), default=float("inf"))
-    fc_max = max((c["fc"] for c in cors), default=float("nan"))
+    if len(cors) < len(corners):
+        add_check(checks, "fail", "环路穿越", "有角点未找到 0 dB 交点，不能判断稳定，请复核扫频范围及模型。")
+    if any(c["crossings"] > 1 for c in cors):
+        add_check(checks, "warn", "多次穿越", "已取最小 PM 及最高交越频率，需进一步做 Nyquist 检查。")
+    fc_max = max((c["fc_high"] for c in cors), default=float("nan"))
     fc_min = min((c["fc"] for c in cors), default=float("nan"))
 
     # 检查
@@ -262,15 +259,17 @@ def voltage_mode_buck(cfg: dict) -> dict:
     else:
         add_check(checks, "fail", "相位裕度(最差角点)", f"PM_min = {worst_pm:.1f}° < 30°")
     if worst_gm >= 10:
-        add_check(checks, "ok", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB ≥ 10 dB" if math.isfinite(worst_gm) else "GM 未穿越 -180°（> 60 dB）")
+        add_check(checks, "ok", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB ≥ 10 dB" if math.isfinite(worst_gm) else "扫频范围内未见 −180° 交点，GM 无数值下界")
     elif worst_gm >= 6:
         add_check(checks, "warn", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB（6–10 dB）")
     else:
         add_check(checks, "fail", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB < 6 dB")
-    if fc_actual > fsw / 5:
-        add_check(checks, "warn" if fc_actual <= fsw / 3 else "fail", "穿越频率", f"fc = {eng(fc_actual, 'Hz')} > fsw/5 = {eng(fsw/5, 'Hz')}")
+    if not math.isfinite(fc_max):
+        add_check(checks, "fail", "穿越频率", "无有效角点")
+    elif fc_max > fsw / 5:
+        add_check(checks, "warn" if fc_max <= fsw / 3 else "fail", "穿越频率", f"fc_max = {eng(fc_max, 'Hz')} > fsw/5 = {eng(fsw/5, 'Hz')}")
     else:
-        add_check(checks, "ok", "穿越频率", f"fc = {eng(fc_actual, 'Hz')} ≤ fsw/5 = {eng(fsw/5, 'Hz')}")
+        add_check(checks, "ok", "穿越频率", f"fc_max = {eng(fc_max, 'Hz')} ≤ fsw/5 = {eng(fsw/5, 'Hz')}")
     if clamp_note:
         add_check(checks, "warn", "相位提升", clamp_note)
 
@@ -415,19 +414,23 @@ def current_mode(cfg: dict) -> dict:
     vin_max = float(cget(cfg, "vin_max", vin))
     load_min = float(cget(cfg, "load_min", 0.1 * iout))
     vin_pts = sorted(set([max(vin_min, 1e-6), vin, vin_max]))
-    load_pts = sorted(set([max(load_min, 1e-6), 0.5 * iout, iout]))
+    load_pts = sorted(set([max(load_min, 1e-6), max(load_min, 0.5 * iout), iout]))
     corners = []
     for v_ in vin_pts:
         for i_ in load_pts:
             if (topo == "buck" and v_ <= vout) or (topo == "boost" and v_ >= vout):
                 continue
             r = bode_eval(lambda f, v_=v_, i_=i_: T_nom(f, v_, i_))
-            corners.append({"vin": v_, "iout": i_, "fc": r["fc"], "pm": r["pm"], "gm": r["gm"], "frhp": params(v_, i_)["frhp"]})
+            corners.append({"vin": v_, "iout": i_, "fc": r["fc"], "pm": r["pm"], "gm": r["gm"], "crossings": r["crossings"], "fc_high": r["fc_high"], "frhp": params(v_, i_)["frhp"]})
     cors = [c for c in corners if math.isfinite(c["pm"]) and math.isfinite(c["fc"])]
     worst_pm = min((c["pm"] for c in cors), default=float("nan"))
     finite_gms = [c["gm"] for c in corners if math.isfinite(c["gm"])]
     worst_gm = min(finite_gms) if finite_gms else float("inf")
-    fc_max = max((c["fc"] for c in cors), default=float("nan"))
+    if len(cors) < len(corners):
+        add_check(checks, "fail", "环路穿越", "有角点未找到 0 dB 交点，不能判断稳定，请复核扫频范围及模型。")
+    if any(c["crossings"] > 1 for c in cors):
+        add_check(checks, "warn", "多次穿越", "已取最小 PM 及最高交越频率，需进一步做 Nyquist 检查。")
+    fc_max = max((c["fc_high"] for c in cors), default=float("nan"))
     fc_min = min((c["fc"] for c in cors), default=float("nan"))
 
     if worst_pm >= 45:
@@ -437,27 +440,32 @@ def current_mode(cfg: dict) -> dict:
     else:
         add_check(checks, "fail", "相位裕度(最差角点)", f"PM_min = {worst_pm:.1f}° < 30°")
     if worst_gm >= 10:
-        add_check(checks, "ok", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB ≥ 10 dB" if math.isfinite(worst_gm) else "GM 未穿越 -180°（> 60 dB）")
+        add_check(checks, "ok", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB ≥ 10 dB" if math.isfinite(worst_gm) else "扫频范围内未见 −180° 交点，GM 无数值下界")
     elif worst_gm >= 6:
         add_check(checks, "warn", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB（6–10 dB）")
     else:
         add_check(checks, "fail", "增益裕度(最差角点)", f"GM_min = {worst_gm:.1f} dB < 6 dB")
-    if fc_actual > fsw / 5:
-        add_check(checks, "warn" if fc_actual <= fsw / 3 else "fail", "穿越频率", f"fc = {eng(fc_actual, 'Hz')} > fsw/5 = {eng(fsw/5, 'Hz')}")
+    if not math.isfinite(fc_max):
+        add_check(checks, "fail", "穿越频率", "无有效角点")
+    elif fc_max > fsw / 5:
+        add_check(checks, "warn" if fc_max <= fsw / 3 else "fail", "穿越频率", f"fc_max = {eng(fc_max, 'Hz')} > fsw/5 = {eng(fsw/5, 'Hz')}")
     else:
-        add_check(checks, "ok", "穿越频率", f"fc = {eng(fc_actual, 'Hz')} ≤ fsw/5")
-    if math.isfinite(p_nom["frhp"]):
-        ratio = fc_actual / p_nom["frhp"]
+        add_check(checks, "ok", "穿越频率", f"fc_max = {eng(fc_max, 'Hz')} ≤ fsw/5")
+    if math.isfinite(p_nom["frhp"]) and cors:
+        crit = max(cors, key=lambda c: c["fc_high"] / c["frhp"])
+        ratio = crit["fc_high"] / crit["frhp"]
         if ratio <= 1 / 3:
-            add_check(checks, "ok", "RHP 零点约束", f"f_RHP = {eng(p_nom['frhp'], 'Hz')}，fc/f_RHP = {ratio:.2f} ≤ 1/3")
+            add_check(checks, "ok", "RHP 零点约束", f"f_RHP = {eng(crit['frhp'], 'Hz')}，fc/f_RHP = {ratio:.2f} ≤ 1/3")
         elif ratio <= 0.5:
             add_check(checks, "warn", "RHP 零点约束", f"fc/f_RHP = {ratio:.2f}（0.33–0.5，偏高）")
         else:
             add_check(checks, "fail", "RHP 零点约束", f"fc/f_RHP = {ratio:.2f} > 0.5，RHP 零点严重侵蚀相位")
-    else:
+        checks[-1]["detail"] += f"（最差 Vin={crit['vin']:g} V，Iout={crit['iout']:g} A）"
+    elif topo == "buck":
         add_check(checks, "ok", "RHP 零点约束", "buck 无 RHP 零点")
-    if p_nom["D"] > 0.5 and topo in ("boost", "ibb"):
-        add_check(checks, "warn", "斜坡补偿", f"D = {p_nom['D']:.2f} > 0.5：确认斜坡补偿足够（次谐波振荡风险）")
+    duty_max = max(duty(v) for v in vin_pts)
+    if duty_max > 0.5:
+        add_check(checks, "warn", "斜坡补偿", f"最大 D = {duty_max:.2f} > 0.5：确认斜坡补偿足够（次谐波振荡风险）")
     if clamp_note:
         add_check(checks, "warn", "相位提升", clamp_note)
 
@@ -508,6 +516,8 @@ def dynamic_checks(cfg: dict, checks: list[dict], T_func: Callable[[float], comp
     if not step_a:
         return {}
     step_a = float(step_a)
+    if topology != "buck":
+        add_check(checks, "warn", "瞬态模型", "Boost/IBB 的阶跃仅作量级参考，需考虑 RHP 零点及开关供能窗口。")
     # 闭环输出阻抗
     fs = log_grid(10.0, 1e8, 40)
     zmax = 0.0
@@ -544,10 +554,8 @@ def dynamic_checks(cfg: dict, checks: list[dict], T_func: Callable[[float], comp
     dv_budget_mv = cfg.get("dv_tran_mv")
     if dv_budget_mv is not None:
         b = float(dv_budget_mv) * 1e-3
-        if droop > b * 1.2:
+        if droop > b:
             add_check(checks, "fail", "负载阶跃 Droop", detail + f" > 预算 {float(dv_budget_mv):g} mV")
-        elif droop > b:
-            add_check(checks, "warn", "负载阶跃 Droop", detail + f" 略超预算 {float(dv_budget_mv):g} mV")
         else:
             add_check(checks, "ok", "负载阶跃 Droop", detail + f" ≤ 预算 {float(dv_budget_mv):g} mV")
     else:
@@ -617,7 +625,7 @@ def render(d: dict) -> str:
     nom_rows = [
         ["穿越频率 fc", eng(nom["fc"], "Hz")],
         ["相位裕度 PM", f"{nom['pm']:.1f}°" if math.isfinite(nom["pm"]) else "-"],
-        ["增益裕度 GM", f"{nom['gm']:.1f} dB" if math.isfinite(nom["gm"]) else ">60 dB"],
+        ["增益裕度 GM", f"{nom['gm']:.1f} dB" if math.isfinite(nom["gm"]) else "未测得"],
     ]
     out.append(table(["指标（标称）", "值"], nom_rows))
     rows = []
@@ -628,13 +636,13 @@ def render(d: dict) -> str:
                 f"{cr['iout']:g}",
                 eng(cr["fc"], "Hz") if math.isfinite(cr["fc"]) else "-",
                 f"{cr['pm']:.1f}°" if math.isfinite(cr["pm"]) else "-",
-                f"{cr['gm']:.1f} dB" if math.isfinite(cr["gm"]) else ">60 dB",
+                f"{cr['gm']:.1f} dB" if math.isfinite(cr["gm"]) else "未测得",
             ]
         )
     out.append(table(["Vin(V)", "Iout(A)", "fc", "PM", "GM"], rows))
     w = d["worst"]
     out.append(
-        f"最差角点: PM_min = {w['pm']:.1f}°, GM_min = {w['gm']:.1f} dB, fc 范围 = {eng(w['fc_min'],'Hz')} ~ {eng(w['fc_max'],'Hz')}"
+        f"最差角点: PM_min = {w['pm']:.1f}°, GM_min = {format(w['gm'], '.1f') + ' dB' if math.isfinite(w['gm']) else '未测得'}, fc 范围 = {eng(w['fc_min'],'Hz')} ~ {eng(w['fc_max'],'Hz')}"
     )
 
     if d.get("dynamic"):
@@ -694,9 +702,19 @@ def main(argv: list[str] | None = None) -> int:
     for k in ("vin", "vout", "iout", "fsw", "l", "cout"):
         if cfg.get(k) is None or float(cfg[k]) <= 0:
             ap.error(f"--{k} 必须为正数")
-    if args.topology == "buck" and args.vin <= args.vout:
+    for k, value in cfg.items():
+        if isinstance(value, float) and (not math.isfinite(value) or value < 0 or (value == 0 and k != "esr")):
+            ap.error(f"无效数值 {k}")
+    lo, hi = cget(cfg, "vin_min", args.vin), cget(cfg, "vin_max", args.vin)
+    if not lo <= args.vin <= hi or cget(cfg, "load_min", args.iout) > args.iout:
+        ap.error("需满足 vin_min ≤ vin ≤ vin_max 且 load_min ≤ iout")
+    if cget(cfg, "vref", 0.8) >= args.vout:
+        ap.error("反馈模型要求 vref < vout，请指定真实基准")
+    if args.dv_tran_mv is not None and args.step_a is None:
+        ap.error("瞬态预算需要 --step-a")
+    if args.topology == "buck" and lo <= args.vout:
         ap.error("buck 拓扑需要 vin > vout")
-    if args.topology == "boost" and args.vin >= args.vout:
+    if args.topology == "boost" and hi >= args.vout:
         ap.error("boost 拓扑需要 vin < vout")
     if args.mode == "voltage":
         if args.topology != "buck":

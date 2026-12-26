@@ -1,0 +1,10 @@
+{
+  "topology": "buck",
+  "vin": 12,
+  "vin_min": 8.5,
+  "vin_max": 60,
+  "vout": 5,
+  "iout": 3.5,
+  "fsw": 600,
+  "l_uh": 8.2
+}

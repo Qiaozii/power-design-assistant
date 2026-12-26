@@ -26,7 +26,7 @@ except Exception:
 
 def load_data(path: str) -> dict:
     p = Path(path)
-    text = p.read_text(encoding="utf-8")
+    text = p.read_text(encoding="utf-8-sig")
     if p.suffix.lower() in (".yaml", ".yml"):
         try:
             import yaml  # type: ignore
@@ -124,8 +124,38 @@ def analyze(data: dict) -> dict:
     if not sources or not stages_raw:
         raise SystemExit("电源树需要至少一个 sources 和一个 stages 节点")
     ambient = float(data.get("ambient_c", data.get("ambient", 25.0)))
+    if not math.isfinite(ambient):
+        raise SystemExit("环境温度需为有限数值")
+    for item in sources + stages_raw:
+        for key in ("i_max", "v_out", "v_in_min", "v_in_max", "rth_ja", "iq_ma",
+                    "enable_delay_ms", "soft_start_ms", "dropout_mv", "ta_c", "tj_max", "sequence_order"):
+            if item.get(key) is None:
+                continue
+            x = float(item[key])
+            if not math.isfinite(x) or (key not in ("ta_c", "tj_max") and x < 0) or (
+                    key in ("i_max", "v_out", "v_in_min", "v_in_max", "rth_ja") and x == 0):
+                raise SystemExit(f"{item.get('id')} 的 {key} 超出范围")
+        if float(item.get("v_in_min") or 0) > float(item.get("v_in_max") or math.inf):
+            raise SystemExit("v_in_min 应 ≤ v_in_max")
+    for src in sources:
+        vn = float(src.get("v_nom", src.get("v_min", 0)))
+        lo, hi = float(src.get("v_min", vn)), float(src.get("v_max", vn))
+        if not (0 < lo <= vn <= hi < math.inf):
+            raise SystemExit("输入源需满足 0 < v_min ≤ v_nom ≤ v_max")
+    for st in stages_raw:
+        efficiency = st.get("efficiency", st.get("eff", 0.9))
+        vals = efficiency.values() if isinstance(efficiency, dict) else [efficiency]
+        if not vals or any(not 0 < float(v) <= 1 for v in vals):
+            raise SystemExit("efficiency 必须为 (0,1] 的小数")
+        if "sequence_order" in st and type(st["sequence_order"]) is not int:
+            raise SystemExit("sequence_order 需为整数")
+        if not isinstance(st.get("enable_after", []), list):
+            raise SystemExit("enable_after 必须为列表")
+
 
     src_by_id = {s.get("id", s.get("name")): s for s in sources}
+    if len(src_by_id) != len(sources) or not all(src_by_id):
+        raise SystemExit("source.id 重复或缺失")
     nodes = [Node(st) for st in stages_raw]
     node_by_id = {n.id: n for n in nodes}
     out_rails = {n.s.get("output", n.id): n for n in nodes}
@@ -152,6 +182,9 @@ def analyze(data: dict) -> dict:
     node_by_id = {n.id: n for n in nodes}
     out_rails = {}
     for n in nodes:
+        for alias in (n.id, n.s.get("output") or n.id):
+            if alias in src_by_id or (alias in out_rails and out_rails[alias] is not n):
+                raise SystemExit(f"节点 id 与输出轨或输入源重名: {alias}")
         out_rails[n.id] = n
         if n.s.get("output"):
             out_rails[n.s["output"]] = n
@@ -211,9 +244,8 @@ def analyze(data: dict) -> dict:
     for n in order:
         s = n.s
         vin_nom, vin_pmin, vin_pmax = parent_vin(n.parent)
-        vin_min_eff = float(s["v_in_min"]) if s.get("v_in_min") is not None else (vin_pmin if vin_pmin is not None else (vin_nom or 1.0))
-        if vin_min_eff <= 0:
-            vin_min_eff = vin_nom or 1.0
+        # 负载电流由实际供电电压决定，v_in_min 是器件额定边界。
+        vin_min_eff = vin_pmin or vin_nom or 1.0
         if vin_nom is None:
             vin_nom = vin_min_eff
         eff_nom = eff_of(s, "nom")
@@ -227,6 +259,12 @@ def analyze(data: dict) -> dict:
             i_avg = float(ld.get("i_avg", ld.get("i_nom", ld.get("i_typical", 0.0))))
             i_peak = float(ld.get("i_peak", i_avg))
             i_sleep = float(ld.get("i_sleep", 0.0))
+            if not any(k in ld for k in ("i_avg", "i_nom", "i_typical")):
+                raise SystemExit(f"{n.id} 缺少负载平均电流 i_avg")
+            if not (0 <= i_avg <= i_peak < math.inf and 0 <= i_sleep <= i_peak):
+                raise SystemExit(f"{n.id} 负载电流需非负且不超过 i_peak")
+            if ld.get("duty") is not None and not 0 <= float(ld["duty"]) <= 1:
+                raise SystemExit("duty 需在 [0,1]")
             own_avg += i_avg
             own_peak += max(i_peak, i_avg)
             own_sleep += i_sleep
@@ -242,20 +280,27 @@ def analyze(data: dict) -> dict:
         pout_peak = n.v_out * n.iout_peak
         pout_sleep = n.v_out * n.iout_sleep
 
-        if not (0 < eff_nom <= 1.2):
-            add_check(n.checks, "warn", "效率输入", f"效率 {eff_nom} 不合理，按 0.9 处理")
-            eff_nom = 0.9
-        if not (0 < eff_peak <= 1.2):
-            eff_peak = eff_nom
-        if not (0 < eff_light <= 1.2):
-            eff_light = eff_nom
-
-        n.pin_avg = n.pout_avg / eff_nom + vin_nom * iq_a
-        n.iin_avg = n.pin_avg / vin_nom
-        pin_peak = pout_peak / eff_peak + vin_min_eff * iq_a
-        n.iin_peak = pin_peak / vin_min_eff
-        pin_sleep = pout_sleep / eff_light + vin_nom * iq_a
-        n.iin_sleep = pin_sleep / vin_nom
+        kind = n.type.lower()
+        if kind == "ldo":
+            n.iin_avg = n.iout_avg + iq_a
+            n.iin_peak = n.iout_peak + iq_a
+            n.iin_sleep = n.iout_sleep + iq_a
+            n.pin_avg = vin_nom * n.iin_avg
+        else:
+            if "efficiency" not in s and "eff" not in s:
+                add_check(n.checks, "warn", "效率输入", "未提供效率，暂用 90%，请按负载和温度复核")
+            n.pin_avg = n.pout_avg / eff_nom + vin_nom * iq_a
+            n.iin_avg = n.pin_avg / vin_nom
+            n.iin_peak = pout_peak / eff_peak / vin_min_eff + iq_a
+            n.iin_sleep = pout_sleep / eff_light / vin_nom + iq_a
+        if vin_pmin is not None and kind in ("ldo", "buck"):
+            headroom = vin_pmin - n.v_out
+            if headroom <= 0 or headroom * 1000 + 1e-9 < float(s.get("dropout_mv", 0)):
+                add_check(n.checks, "fail", "压差", f"最低输入与输出之差 {headroom*1000:.3g} mV，不足以稳压")
+            elif kind == "ldo" and "dropout_mv" not in s:
+                add_check(n.checks, "warn", "压差", "未给 LDO 在目标温度和峰值负载下的 dropout_mv")
+        if vin_pmax is not None and kind == "boost" and vin_pmax >= n.v_out:
+            add_check(n.checks, "fail", "拓扑可行性", "上游最高输入达到或超过 Boost 输出，检查旁路及升降压需求")
         n.ploss = n.pin_avg - n.pout_avg
 
         # 检查: 输入电压
@@ -269,7 +314,7 @@ def analyze(data: dict) -> dict:
         if s.get("v_in_max") is not None and vin_pmax is not None and vin_pmax > float(s["v_in_max"]):
             add_check(
                 n.checks,
-                "warn",
+                "fail",
                 "输入过压",
                 f"上游最大 {vin_pmax:g} V > 本级 v_in_max {float(s['v_in_max']):g} V",
             )
@@ -289,10 +334,13 @@ def analyze(data: dict) -> dict:
         tj_max = s.get("tj_max")
         ta = float(s.get("ta_c", ambient))
         if rth is not None and tj_max is not None and n.ploss >= 0:
-            n.tj = ta + n.ploss * float(rth)
+            thermal_loss = n.ploss
+            if kind == "ldo" and vin_pmax is not None:
+                thermal_loss = vin_pmax * n.iin_avg - n.pout_avg
+            n.tj = ta + thermal_loss * float(rth)
             margin = float(tj_max) - n.tj
             if n.tj > float(tj_max):
-                add_check(n.checks, "fail", "结温", f"Tj {n.tj:.1f} °C > Tj_max {float(tj_max):g} °C (Ploss {n.ploss:.3g} W, RθJA {float(rth):g})")
+                add_check(n.checks, "fail", "结温", f"Tj {n.tj:.1f} °C > Tj_max {float(tj_max):g} °C (热估算损耗 {thermal_loss:.3g} W, RθJA {float(rth):g})")
             elif margin < 10:
                 add_check(n.checks, "warn", "结温", f"Tj {n.tj:.1f} °C，距 Tj_max 仅 {margin:.1f} °C")
             else:
@@ -328,7 +376,8 @@ def analyze(data: dict) -> dict:
         source_rows.append(
             {
                 "id": sid,
-                "v_nom": float(s.get("v_nom", 0.0)),
+                "v_nom": float(s.get("v_nom", s.get("v_min", 0.0))),
+                "i_sleep": d["sleep"],
                 "i_avg": d["avg"],
                 "i_peak": d["peak"],
                 "p_avg": d["p_avg"],
@@ -346,16 +395,36 @@ def analyze(data: dict) -> dict:
         key=lambda n: (n.s.get("sequence_order", 10**6), n.id),
     )
     explicit = [n for n in nodes if n.s.get("sequence_order") is not None]
+    # 含供电父节点与 EN/PG 的依赖排序，不以同序号的字母顺序替代实际先后。
+    from graphlib import TopologicalSorter, CycleError
+    graph = TopologicalSorter()
+    for n in nodes:
+        deps = []
+        if n.parent and n.parent[0] == "stage":
+            deps.append(n.parent[1].id)
+        for dep in n.s.get("enable_after", []):
+            if dep in out_rails:
+                deps.append(out_rails[dep].id)
+            elif not explicit:
+                add_check(seq_checks, "fail", "上电时序", f"{n.id} 的依赖 {dep} 未找到")
+        graph.add(n.id, *deps)
+    try:
+        suggested = [node_by_id[key] for key in graph.static_order()]
+    except CycleError as exc:
+        add_check(seq_checks, "fail", "上电时序", f"供电及使能依赖成环 {exc.args[1]}")
+        suggested = []
     if explicit:
-        # 仅按 order 排序；同序号按 id；缺序号的排在最后
-        pos = {n.id: i for i, n in enumerate(by_order)}
+        if len(explicit) < len(nodes):
+            add_check(seq_checks, "warn", "上电时序", "部分级缺少 sequence_order，不能确认实际先后")
         for n in nodes:
             deps = n.s.get("enable_after", []) or []
             for dep in deps:
                 target = node_by_id.get(dep) or out_rails.get(dep)
                 if target is None:
                     seq_checks.append({"status": "fail", "item": "上电时序", "detail": f"{n.id} 的 enable_after='{dep}' 不存在"})
-                elif pos.get(target.id, -1) >= pos[n.id]:
+                elif "sequence_order" not in target.s or "sequence_order" not in n.s:
+                    continue
+                elif target.s["sequence_order"] >= n.s["sequence_order"]:
                     seq_checks.append(
                         {"status": "fail", "item": "上电时序", "detail": f"{n.id}(顺序 {n.s.get('sequence_order')}) 依赖 {target.id}(顺序 {target.s.get('sequence_order')})，但依赖项未先上电"}
                     )
@@ -366,6 +435,8 @@ def analyze(data: dict) -> dict:
             if n.parent and n.parent[0] == "stage":
                 pnode = n.parent[1]
                 deps = n.s.get("enable_after", []) or []
+                if n in explicit and pnode in explicit and n.s["sequence_order"] <= pnode.s["sequence_order"]:
+                    add_check(seq_checks, "warn", "上电时序", f"{n.id} 未晚于上游 {pnode.id}，需验证 UVLO 及同步启动")
                 if deps and pnode.id not in deps and pnode.s.get("output") not in deps:
                     seq_checks.append(
                         {"status": "warn", "item": "上电时序", "detail": f"{n.id} 的上游 {pnode.id} 未出现在 enable_after 中，确认是否允许先于上游使能"}
@@ -389,7 +460,7 @@ def analyze(data: dict) -> dict:
     else:
         seq_checks.append({"status": "warn", "item": "上电时序", "detail": "未提供 sequence_order；建议显式给出上电顺序与 enable_after 依赖"})
         t = 0.0
-        for i, n in enumerate(order):
+        for i, n in enumerate(suggested):
             delay = float(n.s.get("enable_delay_ms", 0.0))
             t += delay
             seq_rows.append(
@@ -413,6 +484,8 @@ def analyze(data: dict) -> dict:
             iavg = float(ld.get("i_avg", ld.get("i_nom", ld.get("i_typical", 0.0))))
             terminal_p += n.v_out * iavg
     eta_total = (terminal_p / total_pin) if total_pin > 0 else None
+    if any(c["status"] == "fail" and c["item"] == "电源树连接" for c in global_checks):
+        eta_total = None
 
     all_checks: list[dict] = []
     for n in nodes:
@@ -459,7 +532,7 @@ def analyze(data: dict) -> dict:
                 "input": n.s.get("input"),
                 "output": n.s.get("output", n.id),
                 "v_out": n.v_out,
-                "vin_nom": (n.parent[1].get("v_nom") if n.parent and n.parent[0] == "source" else (n.parent[1].v_out if n.parent else None)),
+                "vin_nom": parent_vin(n.parent)[0],
                 "iout_avg": n.iout_avg,
                 "iout_peak": n.iout_peak,
                 "iout_sleep": n.iout_sleep,

@@ -1,0 +1,13 @@
+{
+  "topology": "ldo",
+  "vin": 3.3,
+  "vin_min": 3.1,
+  "vin_max": 3.6,
+  "vout": 2.8,
+  "iout": 0.2,
+  "iq_ma": 0.01,
+  "dropout_mv": 200,
+  "ta_c": 85,
+  "rth_ja": 100,
+  "tj_max": 125
+}

@@ -1,0 +1,15 @@
+{
+  "topology": "buck",
+  "vin": 24,
+  "vin_min": 9,
+  "vin_max": 36,
+  "vout": 5,
+  "iout": 3,
+  "fsw": 500,
+  "l_uh": 10,
+  "cout_uf": 47,
+  "esr_mohm": 10,
+  "step_a": 1,
+  "dv_tran_mv": 50,
+  "fc_khz": 50
+}

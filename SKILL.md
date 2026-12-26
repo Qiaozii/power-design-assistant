@@ -1,184 +1,86 @@
 ---
 name: power-design-assistant
-description: 电源设计 AI 助手（Power Design Assistant）：面向硬件工程的电源树全链路设计与调优技能。用于解析多级供电拓扑、上电时序与动态负载谱，核算稳压器/LDO/DC-DC 选型、电感饱和电流、输出纹波、负载阶跃电压跌落（Droop）、环路相位裕度、热耗散余量与去耦网络；当纹波超标或高速负载阶跃下 Droop 越限时，自动重构反馈/补偿参数与去耦电容网络，并生成闭环仿真与实板验证方案。触发词：电源设计、电源树、power tree、power design、DC-DC、buck、boost、buck-boost、LDO、稳压器选型、纹波、droop、负载阶跃、相位裕度、环路补偿、去耦、PDN、power integrity、上电时序、功耗预算、电源完整性、热设计、电感选型、flyback、EMI 滤波。
+description: 中文电源设计与原理图评审。用于电源树、DC-DC 降压升压与反相、LDO、锂电充电与保护、USB-C PD、隔离电源参考设计检索，核算电感电容、纹波、阶跃跌落、环路裕度、去耦 PDN、启动时序及热风险。支持按型号、工况查厂商与 GitHub 硬件案例。
 ---
 
-# 电源设计 AI 助手（Power Design Assistant）
+# 电源设计助手
 
-把"电源设计"当成一条可计算、可验证、可迭代的链路来处理：**需求 → 电源树 → 选型 → 元件计算 → 环路/动态 → 去耦/PDN → 损耗/热/磁件/保护/EMI/PCB → 闭环仿真或实板复验 → 报告**。任何一步越限都要回到参数或拓扑层重构，并重新验证。
+先给用户最关心的结论、限制工况和下一项验证。只做本次需要的工作。默认用中文和工程单位，负轨保留符号，所有推算标明假设。
 
-## 何时使用
+## 按任务选择入口
 
-- 需要从输入电源（USB/适配器/电池/母线）规划多级电源树并做功耗/效率/电流预算
-- 为某个负载选 DC-DC / LDO / 负载开关 / 充电器，核算纹波、负载阶跃 Droop、热余量
-- 计算 buck/boost/反相 buck-boost 的占空比、电感量、饱和电流、输入/输出电容与纹波
-- 设计或复核环路补偿（Type II / Type III）、相位裕度、穿越频率、增益裕度
-- 设计高速负载的 PDN 去耦电容网络、目标阻抗、反谐振与负载阶跃跌落
-- 出现"纹波超标 / Droop 越限 / 电感饱和 / 温升过高 / 相位裕度不足 / 上电时序冲突"时定位节点并自动重构参数
-- 写出芯片/板级电源设计报告、BOM 需求、仿真与实板测试计划
+- 找案例或评估板，先用 `scripts/cases.py` 搜索，挑工况最接近的 1–3 个，给出编号、原文直链、可迁移部分和关键差异。单问一个元件、公式或故障，直接解答，无需交整机报告。
+- 选型或新设计，先确认输入最低/标称/最高和瞬态，输出电压与方向、持续及峰值电流、是否隔离。缺少会改变拓扑或安全判断的信息时集中询问。可按多个假设分别算的先给范围，不虚构器件限值。
+- 审图或排故，先沿连接器→保护→稳压级→负载追踪，标注位号、网络名和测点。区分确认缺陷、待核风险和缺失资料。优先查极性、过压、交叉供电、短路、FB/EN 参考地和回流路径。截图看不到的层、引脚或封装列待查。
+- 全板方案才展开电源树、损耗、时序、验证和报告。已有 BOM 或指定型号时先验现有设计。量化越限原因，尽量只改一两项，在相同工况下复算并比较副作用。若仍不达标，保留 FAIL 和未解决原因。
 
-## 工作原则（必须遵守）
+## 离线检索与证据
 
-1. **以数据手册为准**：本技能的公式和脚本用于方案估算与预检。任何器件选型、极限参数（Vin 绝对最大值、Isat、RθJA、补偿类型、Vref、限流点）必须以对应 datasheet 为准；无法确认时明确标注"待 datasheet 核实"，不得编造数据。
-2. **先建模再计算**：没有电源树和负载谱就不要直接选器件。需求缺失时先用显式假设补齐（写进报告"假设"章节），关键缺项（输入源、输入电压范围、各路 Vout/Iout、纹波预算、动态负载 ΔI/di-dt、环境温度、时序要求、成本/面积约束）不足 3 项时先向用户确认。
-3. **量化判据，PASS / WARN / FAIL 分级**：每个检查项给出数值、余量和状态，不要只写"满足/不满足"。
-4. **越限必须闭环**：发现 FAIL/WARN → 按下方"越限诊断与自动重构"表修改参数或拓扑 → 重新运行脚本复验 → 在报告中记录变更前后对比和改善幅度。
-5. **区分事实与估计**：脚本输出是解析模型/一阶近似结果，仿真是模型结果，实板数据才是最终结论。明确标注数据来源（解析/仿真/实测）。
-6. **脚本只依赖 Python 3 标准库**（YAML 输入可选依赖 PyYAML）。以下命令均在本技能目录下执行。
+以下命令在技能根目录运行，支持 Python 3.9+。从其他位置调用时，脚本与输入文件都使用实际路径。将用户项目的输出写入项目目录。
 
-## 标准工作流
-
-### 第 1 步：需求与约束收集
-
-整理并输出需求表：输入源与范围（含浪涌/跌落）、各电源轨（名称、Vout、精度、Iout 平均/峰值/睡眠、纹波预算、动态 ΔI 与压摆率）、上电/掉电时序、效率与待机功耗、环境温度与散热条件、板级面积/成本、安规与 EMI 标准、测试与量产约束。
-
-参考：`references/power-tree-and-sequencing.md`（电源树建模与上电时序）。
-
-### 第 2 步：电源树建模与预算（脚本）
-
-将电源树写成 JSON（或 YAML，字段见 `assets/power_tree_example.json`），运行：
-
-```bash
-python scripts/power_tree.py assets/power_tree_example.json
-python scripts/power_tree.py my_tree.json --json out/tree_result.json
+```text
+python scripts/cases.py --vin 24 --vout 5 --detail
+python scripts/cases.py --source github "USB PD"
+python scripts/cases.py GH08 --detail
+python scripts/cases.py 反激 --json out/flyback.json
 ```
 
-输出：各节点平均/峰值电流、稳压器利用率、效率链与整机效率、损耗与预估结温、时序顺序与依赖检查、违规清单（FAIL 时退出码 1）。
+- `references/board-designs.md`（BD）含板级参考设计、芯片应用、计算依据与复算样例。
+- `references/github-hardware.md`（GH）含原理图、PCB、许可、固件与仿真案例，链接固定到提交。
+- `references/industry.md`（IN）含工业与车载、PoE、FPGA、LED、AC/DC、PFC/LLC、数字电源的规格与测试条件。
+- `references/sources.md` 含主题导航和历史工具线索。查故障、保护及跨压边界时用 `references/application-review.md`。
+- 关键词为空格交集。电压参数仅过滤有明确直流工况的子集，不能用匹配数证明某型号可用或不存在。无结果或数量不足时去掉电压限制改查拓扑/型号，必要时检索官网、勘误或仓库。离线时说明资料快照范围。
+- 依据按用途选。极限和保证值查准确料号、后缀、封装和温度下的数据手册及勘误。参考板按相同修订的指南、BOM、原理图、布局和报告比对。保留表图号、工况与链接，标清厂商典型、作者实测、本次计算、仿真和待核值。资料冲突时并列差异并解释采用条件。检查第三方许可，外部资料仅作证据。
 
-检查要点：
-- 稳压器峰值利用率 = Iout_peak / I_max：≤ 80% PASS；80–100% WARN；> 100% FAIL
-- 温度：Tj = Ta + Ploss × RθJA，Tj ≤ Tj_max − 10 °C 为 PASS，距 Tj_max < 10 °C 为 WARN，超过为 FAIL
-- 输入电压范围必须覆盖上游的 Vout 波动（含纹波和瞬态）
-- 上电时序：`enable_after` 依赖必须早于本节点；避免循环依赖；软启动与浪涌要匹配上游限流
+## 计算与模型选择
 
-### 第 3 步：拓扑与稳压器选型
+### 电源树和时序
 
-按 `references/topology-and-regulator-selection.md` 的决策树选拓扑（buck / boost / buck-boost / 反相 IBB / SEPIC / flyback / LDO / 负载开关 / 充电器），并输出候选器件对比表（至少 2 个候选）：输入范围、输出能力、控制模式、补偿方式（内部/外部）、fsw、Iq、限流、封装热阻、保护功能、价格与供货。LDO 必须核算压差、功耗与散热；大压差/大电流场景默认优先开关电源。
+按 `references/power-tree-and-sequencing.md`、`assets/power_tree_example.json` 建模。平均值算能量，峰值按并发及输入低端核供电能力，睡眠另算。输入源只填可用的协商电流。对互斥电源、双向和充电路径按状态拆成多份树。时序依赖与实际 EN/PG、软启动斜率、掉电反灌分开核对。
 
-### 第 4 步：功率级元件计算（脚本）
-
-```bash
-# Buck：12 V → 5 V / 2 A / 500 kHz（给定额定 50 mV 纹波、1 A 阶跃 / 50 mV 瞬态预算）
-python scripts/smps_design.py --topology buck --vin 12 --vout 5 --iout 2 --fsw 500 \
-  --ripple-ratio 0.3 --ripple-mv 50 --esr-mohm 10 --isat 8 --step-a 1 --dv-tran-mv 50 --fc-khz 50 --vref 0.8
-# Boost：3.7 V → 12 V / 1 A / 500 kHz
-python scripts/smps_design.py --topology boost --vin 3.7 --vout 12 --iout 1 --fsw 500 --ripple-ratio 0.3
-# 反相 buck-boost：5 V → -5 V / 1 A
-python scripts/smps_design.py --topology ibb --vin 5 --vout 5 --iout 1 --fsw 500
-# LDO：5 V → 3.3 V / 0.5 A
-python scripts/smps_design.py --topology ldo --vin 5 --vout 3.3 --iout 0.5 --rth-ja 60 --ta 40
+```text
+python scripts/power_tree.py assets/power_tree_example.json --json out/tree.json
 ```
 
-输出：占空比、电感量与峰值/有效值电流、饱和电流需求、输入/输出电容有效值电流与纹波估算、瞬态压降估算、反馈分压推荐值（E96/E24）、逐项检查与违规项。
+### 拓扑与元件
 
-关键设计规则（详见 `references/component-sizing.md`）：
-- 电感纹波比 ΔIL / Iout：20%–40%（低噪优先 20%–30%）
-- 电感饱和电流：Isat ≥ Ipeak × 1.3（最低 ≥ 1.15×，且必须覆盖启动/短路限流峰值）
-- 输出纹波预算：ΔVpp = ΔIL/(8·fsw·C) + ΔIL·ESR（buck）；boost/IBB 按 Iout·D/(fsw·C) + ΔIL·ESR
-- MLCC 容量按直流偏压/温度/老化降额修正（典型 −20%~−60%，必须以厂商曲线为准）
-- 电容耐压降额：建议 ≥ 1.5×~2× 工作电压
-- 负载阶跃压降：ΔV ≈ ΔI_step·ESR + max(ΔI_step/(2π·fc·C), 0.5·ΔI_step²·L/((Vin−Vout)·C))（buck CCM）；未给瞬态预算时脚本按 5%·Vout 参考值估算并标注
+参考 `references/topology-and-regulator-selection.md` 与 `references/component-sizing.md`。降压查最小导通时间和低压差，升压查最低输入的峰值电流及关机直通，LDO 用最低输入验压差、最高输入验热。输入跨越目标电压时评估非反相升降压或 SEPIC。反相 IBB 在脚本使用正的输出幅值，实际极性为负。四开关升降压、反激、充电器和电荷泵不套 IBB 模型。
 
-### 第 5 步：环路补偿与动态响应（脚本）
-
-```bash
-# 电压模式 buck + Type III 运放补偿自动设计（fc 目标 50 kHz，PM 目标 60°）
-python scripts/loop_analysis.py --mode voltage --topology buck --vin 12 --vout 5 --iout 2 \
-  --fsw 500 --l 10e-6 --cout 47e-6 --esr 10e-3 --vref 0.8 --rbot 10e3 --fc 50 --pm 60
-# 峰值电流模式 + Type II 跨导补偿（gm_ps 单位 A/V，来自 datasheet/设计工具）
-python scripts/loop_analysis.py --mode current --topology boost --vin 3.7 --vout 12 --iout 1 \
-  --fsw 500 --l 22e-6 --cout 100e-6 --esr 5e-3 --vref 0.8 --gm-ps 2 --gm-ea 300e-6 --fc 2 --pm 60
+```text
+python scripts/smps_design.py --design assets/bd01_buck.json --json out/buck.json
+python scripts/smps_design.py --design assets/bd06_boost.json
+python scripts/smps_design.py --design assets/bd09_ibb.json
+python scripts/smps_design.py --design assets/bd11_ldo.json
+python scripts/smps_design.py --topology buck --vin-min 9 --vin 12 --vin-max 24 --vout 5 --iout 2 --fsw 500 --l-uh 10 --cout-uf 47 --esr-mohm 10 --ripple-mv 50 --step-a 1 --dv-tran-mv 50 --fc-khz 50
 ```
 
-输出：补偿网络元件值（R/C）、穿越频率 fc、相位裕度 PM、增益裕度 GM、输出阻抗峰值、负载阶跃压降估计，以及 Vin/负载角点下的最差裕度表。
+- `--design` 可叠加 CLI 覆盖。脚本字段用 µH、有效 µF、mΩ、mV，频率用 kHz。三点共用 L/C，读 `corners` 逐点复查。进一步按电感直流偏置、频率容差、MLCC 降额和最高温度分别重跑。
+- 仅当手册给出相符的峰值限流，才用 `--ilim-min` 核正常峰值、`--ilim-max` 联合 `--isat` 核保护上限。最小导通和关断用 `--ton-min-ns`、`--toff-min-ns`。超限时先确认是否允许降频或跳脉冲。不要把开关电流当负载能力。
+- 未指定的 ESR、反馈基准、效率和带宽只能作初估。无预算的结果不判实物达标。脚本按 CCM，临界或轻载时核对强制 PWM、DCM、PFM 或突发模式。选型按有效容值、ESR/ESL、温升电流与实际器件曲线。
 
-关键判据（详见 `references/loop-compensation.md`）：
-- 相位裕度 PM ≥ 45°（推荐 50°–70°）；< 45° WARN，< 30° FAIL
-- 增益裕度 GM ≥ 10 dB
-- 穿越频率 fc ≤ fsw/5（电压模式推荐 fsw/10；电流模式推荐 fsw/10 以下）；boost/IBB/flyback 还需 fc ≤ fRHP/3（推荐 ≤ fRHP/5）
-- 用 `--vin-min/--vin-max/--load-min` 扫角点，报告最差 PM
+### 环路与去耦
 
-### 第 6 步：去耦与 PDN（脚本）
-
-```bash
-python scripts/pdn_decoupling.py assets/pdn_example.json
-python scripts/pdn_decoupling.py assets/pdn_example.json --suggest
+```text
+python scripts/loop_analysis.py --mode voltage --topology buck --vin 12 --vout 5 --iout 2 --fsw 500 --l 10e-6 --cout 47e-6 --esr 0.01 --vref 0.8 --rbot 10000 --fc 50 --pm 60
+python scripts/loop_analysis.py --mode current --topology boost --vin 3.7 --vout 12 --iout 1 --fsw 500 --l 22e-6 --cout 100e-6 --esr 0.005 --vref 0.8 --gm-ps 2 --gm-ea 300e-6 --fc 2
+python scripts/pdn_decoupling.py assets/pdn_example.json --suggest --json out/pdn.json
 ```
 
-> 示例 `assets/pdn_example.json` 故意保留了 14.96 MHz 反谐振越限（原始配置 FAIL）；加 `--suggest` 会给出增补方案并将增补后结论变为 PASS，用于演示"越限 → 自动重构 → 复验"流程。实际使用时按 `suggestions.added` 更新 `capacitors` 后重新运行即可得到 PASS。
+- `references/loop-compensation.md` 适用于外补偿的电压模式 Buck 或已知等效跨导的峰值电流模式。脚本用 H、F、Ω 和 kHz，示例跨导是演示值。内补偿先查芯片允许的 L/C、ESR 和布局。用 `--vin-min`、`--vin-max`、`--load-min` 检查角点。初筛参考 PM≥45°、GM≥10 dB、fc≤fsw/5，存在 RHP 零点时优先 fc≤fRHP/5。无交点、多个交点或轻载退出 CCM 必须另核。
+- `references/decoupling-and-transient.md`、`assets/pdn_example.json` 用于去耦与反谐振。单边电压余量先扣静差、直流压降和纹波，再分配瞬态预算。核查时窗、上升时间和安装电感。示例原配置故意 FAIL，增补结果看 `suggestions.after`，加 `--save-suggested out/pdn_next.json` 可另存增补配置，再用 `python scripts/pdn_decoupling.py out/pdn_next.json` 单独复算。新文件名须未占用，未增补时不会写文件。不要把改善阻抗直接等同改善阶跃。
 
-输出：目标阻抗 Ztarget = ΔV_tran/ΔI_step、全频段阻抗曲线峰值与反谐振点、各频段是否达标、负载阶跃 Droop 时域估计（FFT）、添加电容建议（`--suggest`，按 `candidates` 逐个追加并在 `max_add` 范围内收敛）。JSON 中 `vrm` 支持 `r_mohm/l_nh/bw_khz`（带宽内感性项被环路抑制的近似）。
+## 诊断和交付
 
-关键判据（详见 `references/decoupling-and-transient.md`）：
-- 关心频段内 max|Z_PDN(f)| ≤ Ztarget（含 ≥ 3 dB 余量更佳）
-- 反谐振峰不得高出目标阻抗；相邻容值 decade 错开、ESR 适度阻尼、减小安装电感（多过孔/近负载）
-- 大容量 bulk + 中频 MLCC + 高频小容值 MLCC 分层配合，按直流偏压降额后的有效容值计算
-- 负载阶跃校核：ΔV_droop ≤ 瞬态预算（如 ±3% Vout），并检查过冲与振铃
-
-### 第 7 步：损耗/热/磁件/保护/EMI/PCB 与验证
-
-- 损耗、热与磁件：`references/loss-thermal-and-magnetics.md`（MOSFET 导通/开关/栅极损耗、RDS(on) 温度系数、电感 DCR/磁芯损耗、iGSE、集肤效应、RθJA 的局限与散热设计、Tj 迭代）
-- 输入保护/EMI/PCB：`references/protection-emi-pcb.md`（反接、预充、TVS 浪涌、ESD、hold-up、DM/CM 滤波、Middlebrook 判据、阻尼、IPC-2221 走线/过孔、IEC 60664 爬电/电气间隙、Kelvin 反馈布线）
-- 仿真与实板验证：`references/simulation-and-bench-verification.md`（ngspice/LTspice 闭环仿真、平均模型 vs 开关模型、环路注入、Monte Carlo、纹波/负载阶跃/Bode/热/时序/保护实测方法与验收判据）
-- 交付物：按 `assets/design_report_template.md` 输出完整报告，并用 `assets/design_review_checklist.md` 逐项自检
-
-## 越限诊断与自动重构
-
-| 症状 (FAIL/WARN) | 优先检查 | 自动重构动作（改完后重跑对应脚本复验） |
+| 症状 | 优先查证 | 复算与复测 |
 |---|---|---|
-| 纹波超标 | 电感纹波、Cout 有效容值（DC bias）、ESR、fsw | 增大 L 或 fsw；增加/更换低 ESR Cout；降低纹波比；复核 C_in RMS |
-| 负载阶跃 Droop 越限 | ESR 压降、环路 fc、LC 储能、电感电流斜率 | 增 Cout 并降 ESR；提高 fc（检查 PM/GM）；Cff 前馈；必要时加去耦电容或提高 fsw |
-| 相位裕度不足 (<45°) | 穿越频率过高、LC 谐振 Q、输出电容 ESR 零 | 降低 fc；提高 Type II/III 相位提升（调整零极点/K 因子）；增大输出电容或 ESR 阻尼；减小 L/C 谐振 Q |
-| 穿越频率不足/响应慢 | 补偿增益低、功率级增益低 | 提高补偿增益 Rf/Rc；靠近可行上限重算 fc，并确认 fc ≤ fsw/5、≤ fRHP/3 |
-| 增益裕度不足 (<10 dB) | 次极点/采样极点、fsw/2 附近增益 | 减小 fc，限制补偿高频增益（降低 fp 或增 C_p），避开 fsw/2 谐振 |
-| 电感饱和 (Isat < Ipeak×1.15) | Ipeak 含纹波与限流、启动电流 | 提高 L 降纹波；提高 Isat 等级；确认电流限流与 OCP；检查磁芯偏置曲线 |
-| 温升过高 / Tj 超限 | Ploss、RθJA、RDS(on) 热更新、铜箔面积 | 降低 RDS(on)/开关损耗（fsw/L 权衡）；改大封装或加散热过孔/铜区；降额使用；必要时 2×并联或换拓扑 |
-| 稳压器利用率 >80% | 峰值电流、限流点、电感饱和 | 换更大 Iout 等级器件或多相/并联；降低峰值负载；核算限流与软启动 |
-| 上电时序冲突/浪涌过大 | EN/PG 依赖、软启动、输入电容 | 重排 enable_after；加大软启动；加 RC 延时/时序控制器；升级为带 PG 的稳压器 |
-| PDN 反谐振/阻抗峰 | 容值配比、ESR、安装电感 | 增加中间容值去耦；给 bulk 电容串/并阻尼电阻；减小过孔回路电感；移动电容靠近负载 |
-| 效率偏低 | 开关损耗、DCR、Iq、二极管/Vf | 降 fsw、选低 DCR/低 Qg 器件、同步整流、轻载 PFM/低 Iq 器件 |
+| 稳态纹波或尖峰过大 | 先分辨探头回路、开关基波、振铃及跳脉冲 | 用短地弹簧在相同带宽复测，复查有效 Cout、ESR、热回路及阻尼 |
+| 负载阶跃复位 | 在负载脚和稳压器端同时量测，区分 ESR 阶跃、走线电感与环路恢复 | 固定起止电流与边沿，复查本地去耦、限流、带宽和卸载过冲 |
+| 过热或电感啸叫 | 核对模式、波形、损耗分布与磁件偏置 | 看最高温、最大输入与最低输入，重新核温升、效率、饱和及短路恢复 |
+| PM/GM 或反谐振风险 | 查单位、控制方式、采样延时、交越点、阻抗峰 | 调整可用补偿或阻尼，固定元件后重扫角点，测 Bode 和负载阶跃 |
+| 上电失败或切换掉电 | 查电源合同、浪涌、UVLO、EN/PG、预偏置和反灌 | 分状态复查启动、拔插、低电压与故障保护 |
 
-**重构循环模板**：运行脚本 → 记录违规项 → 按表选择 1–2 项改动 → 更新参数 JSON/命令 → 重跑 → 输出"变更前/后"指标对比 → 重复直到无 FAIL，WARN 需说明取舍。
+损耗和磁件用 `references/loss-thermal-and-magnetics.md`。PCB、保护和 EMI 用 `references/protection-emi-pcb.md`。验证按 `references/simulation-and-bench-verification.md`。涉及市电、高压、大电流或电芯，先确定绝缘等级、可用测量设备、保护和故障能量。缺少相关条件时仅作方案分析，保留专业安全评审和认证事项。
 
-## 输出约定
+完整交付参考 `assets/design_report_template.md` 与 `assets/design_review_checklist.md`。列出需求、假设、证据、各点余量、越限及变更前后、待验证项。不能用放宽用户指标消除 FAIL。数值不足记待核，仿真和实板未做就如实写明。
 
-最终交付一份 Markdown 报告（模板见 `assets/design_report_template.md`），必须包含：
-1. 需求与假设（标注待确认项）
-2. 电源树与功耗预算表（含效率链、整机效率、利用率）
-3. 选型对比与结论（含 datasheet 核实状态）
-4. 元件计算表（含公式、取值、标准值建议）
-5. 环路/动态/去耦检查表（含各角点最差裕度、PASS/WARN/FAIL）
-6. 损耗与热预算表
-7. 违规项、重构记录与改善幅度
-8. 验证计划（仿真 + 实板测试项、判据、仪器设置）
-9. 风险与待办（datasheet 核实、实测修正）
-
-## 脚本速查
-
-| 脚本 | 用途 | 主要输入 |
-|---|---|---|
-| `scripts/power_tree.py` | 电源树预算/效率链/热/时序检查 | JSON/YAML 电源树 |
-| `scripts/smps_design.py` | buck/boost/IBB/LDO 元件计算与检查 | CLI 参数或 `--design x.json` |
-| `scripts/loop_analysis.py` | 环路补偿综合 + Bode 裕度 + 负载阶跃 | CLI 参数 |
-| `scripts/pdn_decoupling.py` | PDN 阻抗/反谐振/阶跃 Droop/去耦增补建议 | JSON（含 capacitors/candidates） |
-
-**机器可读接口（供智能体/自动画图调用）**：所有脚本支持 `--json <file>` 输出严格合法 JSON（顶层含 `tool`、`schema_version`、`overall` 与 `checks[{status,item,detail}]`；`inf/nan` 会输出为 `null`）。退出码：`0` = 无 FAIL（可含 WARN）；`1` = 存在 FAIL，或脚本校验/运行错误（stderr 给出原因，如缺字段、拓扑不可行）；`2` = CLI 参数用法错误（argparse）或未预期异常。详细字段契约、编排流程与自动画图数据映射见 `references/agent-integration.md`。调用脚本时应以 JSON 为准，不要解析人类可读文本。
-
-## 参考文档索引
-
-- `references/power-tree-and-sequencing.md`：多级拓扑解析、预算、动态负载谱、上电时序
-- `references/topology-and-regulator-selection.md`：拓扑决策树、稳压器/LDO 选型参数
-- `references/component-sizing.md`：buck/boost/IBB/LDO 公式、电容/电感/分压计算与算例
-- `references/loop-compensation.md`：小信号模型、Type II/III、K 因子、裕度判据与调试
-- `references/decoupling-and-transient.md`：目标阻抗、去耦网络、反谐振、Droop 物理量
-- `references/loss-thermal-and-magnetics.md`：损耗、热、电感/变压器磁设计
-- `references/protection-emi-pcb.md`：输入保护、TVS/ESD、EMI 滤波、PCB 规则
-- `references/simulation-and-bench-verification.md`：闭环仿真、Monte Carlo、实板测试与判据
-- `references/agent-integration.md`：智能体集成契约（JSON 字段、退出码、编排流程、自动画图数据映射）
-- `references/sources.md`：本技能知识提炼自哪些开源项目/资料
-
-## 边界与免责
-
-- 本技能不替代 datasheet、厂商设计工具（如 TI WEBENCH、LTpowerPlanner、ADI LTpowerCAD 等）与安规/认证流程，也不替代实板测试。
-- 默认工作在 IEEE 1554 / IPC-9592 类工程方法论下：先量测、后假设；仿真与实测差异必须记录并回归模型。
-- 模拟/建模结果仅在一阶模型假设范围内有效（详见各参考文档末尾的"模型边界"）。
+所有脚本支持 `--json 文件`，详见 `references/agent-integration.md`。退出 0 可含 WARN，1 为 FAIL 或校验错误，2 为命令用法错误或异常。读取本次新生成的 JSON，优先看 checks、角点和缺失信息。PASS 只覆盖已计算项。

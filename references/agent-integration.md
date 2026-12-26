@@ -19,12 +19,16 @@
 
 | 字段 | 含义 |
 |---|---|
-| `tool` | 脚本标识：`power_tree` / `smps_design` / `loop_analysis` / `pdn_decoupling` |
+| `tool` | 脚本标识：`cases` / `power_tree` / `smps_design` / `loop_analysis` / `pdn_decoupling` |
 | `schema_version` | 当前 `"1.0"`；字段只增不改，破坏性变更会递增版本 |
 | `overall` | `"PASS"` / `"WARN"` / `"FAIL"`（由 `checks` 汇总） |
 | `checks` | 数组，元素为 `{ "status": "ok"|"warn"|"fail", "item": "...", "detail": "..." }`；智能体据此决定是否重构及重构对象 |
 
 ## 2. 各脚本输入/输出字段
+
+### 2.0 `cases.py`
+
+`python scripts/cases.py [关键词 ...] [--source board|github|industry] [--vin V] [--vout V] [--detail] [--json out.json]`。返回 count、results 以及查询条件。每条有 id、title、source、evidence、review、links、file、preset 与 dc。dc 为空表示未按直流输入及固定输出建索引，非空为 [低端, 高端, [带符号输出档]]。输入电压点和区间仅代表资料中的条件，不能保证任意组合均可带满载。未命中返回 WARN 和空列表。检索 PASS 仅指发现资料。
 
 ### 2.1 `power_tree.py`
 
@@ -37,7 +41,7 @@
 | `project` | 否 | 项目名 |
 | `ambient_c` | 否 | 环境温度 °C（默认 25） |
 | `sources[]` | 是 | `{id, name?, v_nom, v_min?, v_max?, i_max?}` |
-| `stages[]` | 是 | `{id, name?, type, input, output, v_out, v_in_min?, v_in_max?, i_max?, efficiency?(number 或 {nom,peak,light}), iq_ma?, rth_ja?, tj_max?, ta_c?, sequence_order?, enable_after?[], enable_delay_ms?, soft_start_ms?, loads[]}` |
+| `stages[]` | 是 | `{id, name?, type, input, output, v_out, v_in_min?, v_in_max?, dropout_mv?, i_max?, efficiency?(number 或 {nom,peak,light}), iq_ma?, rth_ja?, tj_max?, ta_c?, sequence_order?, enable_after?[], enable_delay_ms?, soft_start_ms?, loads[]}` |
 | `stages[].loads[]` | 否 | `{name?, i_avg, i_peak?, i_sleep?, duty?, di_dt_a_us?}`（也接受 `i_nom`/`i_typical` 作为 `i_avg` 别名） |
 
 `input` 可以是 `sources[].id`、上游 `stages[].output` 或上游 `stages[].id`；`enable_after` 可引用 stage id 或输出轨名。
@@ -47,7 +51,7 @@
 | 字段 | 说明 |
 |---|---|
 | `stages[]` | `{id, name, type, input, output, v_out, vin_nom, iout_avg, iout_peak, iout_sleep, i_max, util_peak, iin_avg, iin_peak, iin_sleep, pout_avg, pin_avg, ploss, tj, loads[{name,i_avg,i_peak,i_sleep,duty,di_dt_a_us}], checks[]}` |
-| `sources[]` | `{id, v_nom, i_avg, i_peak, p_avg, i_max, status, detail}` |
+| `sources[]` | `{id, v_nom, i_avg, i_peak, i_sleep, p_avg, i_max, status, detail}` |
 | `sequencing[]` | `{order, id, rail, v_out, delay_ms, cum_ms, enable_after, soft_start_ms}` |
 | `total_input_power_w` / `terminal_load_power_w` | 总输入功率 / 终端负载功率 W |
 | `overall_efficiency` | 终端负载功率 / 输入功率（可能为 `null`） |
@@ -63,13 +67,15 @@
 | 字段 | 说明 |
 |---|---|
 | `topology` | `buck` / `boost` / `ibb` / `ldo` |
-| `inputs` | 回显完整输入配置（含默认值） |
+| `inputs` | 回显输入配置，未提供的参数可能采用脚本内部默认值 |
 | `recommendations` | 选型需求：`l_uh, l_req_uh, isat_req_a, irms_a, i_sw_rms_a, i_rect_rms_a, v_sw, cin_rms_a, cout_rms_a, cout_uf, cout_req_uf, cout_req_tran_uf, cout_vrating_min, cin_vrating_min, rtop_k, rbot_k, vout_set`；LDO 为 `ploss_w, efficiency, headroom_mv, tj, iout_max_thermal` |
 | `result` | 数值结果（便于直接绑定到画图/计算）：SMPS：`D, fsw_khz, L_uh, delta_i_a, ripple_ratio, i_peak_a, i_valley_a, i_rms_a, i_sw_rms_a, i_rect_rms_a, v_sw_v, cin_rms_a, cout_rms_a, cout_uf, ripple_mv, droop_mv, isat_req_a, rtop_kohm, rbot_kohm, vout_set_v`；LDO：同 `recommendations` |
 | `notes[]` | 自动取值（E24 向上取整等）说明 |
 | `checks[]` / `overall` | 见通用约定 |
 
 兼容性：根级仍保留 `D, L_H, delta_i, i_peak, i_rms, cout_uf, ripple_v, droop_v` 等旧键（可能为 `null`）。
+
+SMPS 的 assumptions 记录若干关键估算参数，recommendations.isat_meets_steady_target 仅表示给出的 Isat 达到稳态 Ipk×1.3 经验目标。目标未知或未达到均为 false。顶层 result 为标称点，提供电压范围时 SMPS 增加 corners，含各点 vin、checks 和计算值。推荐应力在所扫点取大值，主表的纹波和占空比仍是标称值。增加 il_avg_a、iout_crit_a、ton_ns、toff_ns、ripple_esr_mv、ripple_cap_mv。可填 ton_min_ns、toff_min_ns、ilim_min、ilim_max（后两者单位 A，仅峰值限流）。LDO 在 vin_hot_v 核热，效率按标称输入。拓扑不支持给定范围时返回 FAIL 和空结果，禁止继续提取元件。JSON 输入使用下划线，未知字段报错。明确给定的纹波和瞬态预算只要被超过即 FAIL。
 
 ### 2.3 `loop_analysis.py`
 
@@ -86,13 +92,15 @@
 | `fc_target_hz, pm_target_deg` | 设计目标 |
 | `gain_at_fc_db, plant_phase_at_fc_deg, phase_boost_deg, K, fz_hz` | K 因子综合中间量；补偿极点键：电压模式 `fp_hz`、电流模式 `fp_comp_hz` |
 | `components` | 电压模式：`Ri_ohm, Rz_ohm, Cz_f, Rf_ohm, Cf_f, Cp_f`；电流模式：`gm_ea_s, Rc_ohm, Cc_f, Cp_f` |
-| `nominal` | `{fc, pm, gm}`（`gm` 可能为 `null` 表示未穿越 −180°，即 >60 dB） |
-| `corners[]` | `{vin, iout, fc, pm, gm, [frhp]}`（数值可能为 `null`） |
+| `nominal` | `{fc, pm, gm}`（`gm` 可能为 `null` 表示扫描未见 −180° 交点，不能推断具体下界） |
+| `corners[]` | `{vin, iout, fc, pm, gm, crossings, fc_high, [frhp]}`（数值可能为 `null`） |
 | `worst` | `{pm, gm, fc_min, fc_max}` |
 | `dynamic` | 当传入 `--step-a` 时存在：`{droop_v, z_cl_max_ohm, f_zmax_hz, esr_drop_v, charge_drop_v, slew_drop_v}` |
 | `checks[]` / `overall` | 见通用约定 |
 
 ### 2.4 `pdn_decoupling.py`
+
+加 `--save-suggested 新文件.json` 隐含 `--suggest`。有增补时另存可复算的配置，保留安装电感和原单位并扣减候选的剩余数量。建议原始数据为 `suggestions.replay_config`，无增补时为 null。直接把 added 塞进 capacitors 会造成字段与单位错误。
 
 命令：`python scripts/pdn_decoupling.py <pdn.json> [--suggest] [--json out.json]`
 
@@ -107,6 +115,7 @@
 | `candidates[]` | 同 capacitor 字段 + `max_add?`（允许追加的最大颗数）；用于 `--suggest` 贪心增补（每次 +1 颗） |
 | `sweep` | `{f_min_hz, f_max_hz, points_per_decade}` |
 | `eval_band_hz` | `[f_low, f_high]` 关心频段（默认 `[f_min, f_max]` 中不超过 1e8） |
+| `step_rise_ns` | 顶层，线性边沿的完整持续时间，需小于周期的 1/4，至少 4 个采样点，建议更密 |
 | `step_response` | `{span_us, fft_points}`（`fft_points` 会向上取 2 的幂） |
 | `suggest_max_steps` | `--suggest` 最多迭代步数（默认 40） |
 
@@ -118,27 +127,27 @@
 | `z_target_ohm` | `transient_budget_mv·1e-3 / i_step` |
 | `band_hz` | 评估频段 |
 | `capacitors[]` | 预处理后的电容组：`{name, c_nom_uf, c_eff_f, esr_ohm, l_h, derate_pct, count, srf_hz}` |
-| `sweep` | `{f_max_hz, z_max_ohm, peaks: [[f, |Z|], ...]}` |
+| `sweep` | `{f_max_hz, z_max_ohm, peaks: [[f, abs(Z)], ...]}` |
 | `step` | `{v_peak_droop_mv, v_overshoot_mv, v_final_mv, t_peak_us, t_settle_us, settle_exceeds_window, f_ring_hz, n, dt, df}` |
-| `suggestions` | 无 `--suggest` 时为 `null`；否则 `{added[{name,count,c_eff_f,esr_ohm,l_h,c_nom_uf,derate_pct}], log[], final_caps, before_z_max, before_f_max, after{z_max_ohm,f_max_hz,v_peak_droop_mv,t_settle_us,f_ring_hz,overall,checks[]}|null, note?}` |
-| `checks[]` / `overall` | 原始配置的检查与结论（`--suggest` 时 `checks` 末尾追加"去耦重构后-*"项，但 `overall` 仍按原始配置计算） |
+| `suggestions` | 无 `--suggest` 时为 `null`；否则 `{added[{name,count,c_eff_f,esr_ohm,l_h,c_nom_uf,derate_pct}], log[], final_caps, replay_config, before_z_max, before_f_max, after{z_max_ohm,f_max_hz,v_peak_droop_mv,t_settle_us,f_ring_hz,overall,checks[]}|null, note?}` |
+| `checks[]` / `overall` | 仅原始配置的检查与结论，增补检查单列在 `suggestions.after.checks` |
 
 ## 3. 智能体推荐编排流程
 
 ```text
 1. 需求收集：输入源、电压范围、各轨 Vout/Iout(avg/peak/sleep)/纹波/动态 ΔI/di-dt、时序、Ta、标准、成本
 2. 写 power_tree.json → power_tree.py --json out/tree.json
-   - 解析 stages[].checks / sources[].checks（status=fail → 先重构：换更大 I_max / 降负载 / 改拓扑 / 散热）
+   - 解析 checks / stages[].checks / sources[].status（status=fail → 先重构：换更大 I_max / 降负载 / 改拓扑 / 散热）
 3. 对每条需要核算的电源轨：
    a. 选拓扑（reference: topology-and-regulator-selection.md）
    b. smps_design.py --json out/rail_<i>.json
       - 若 fail：按 SKILL.md 越限表改参数（Cout、L、fsw、Isat、Vref/Rbot）重跑
    c. loop_analysis.py --json out/loop_<i>.json（若为电压模式或已知 gm_ps）
       - 若 pm/fc/gm fail：降低 fc 或换算补偿网络后重跑
-      - 如接电流模式/内部补偿器件：可用 --mode current，gm_ps 由 datasheet/工具提供
+      - 仅外补偿峰值电流模式且已知 gm_ps 时用 --mode current。内补偿查厂商 L/C 和稳定区间
    d. 高速轨（动态负载 ΔI 大/di-dt 高）：
       pdn_decoupling.py pdn_<i>.json --json out/pdn_<i>.json
-      - 若 fail：运行 --suggest；将 suggestions.added 合并进 capacitors 后再跑直到 overall != FAIL
+      - 若 fail：用 --save-suggested out/new.json 另存建议再复核。无方案或仍越限需回查布局、模型和预算
 4. 生成交付物：
    - design_report.md（用 assets/design_report_template.md + 各 JSON 数值）
    - 电源树图 / 接口框图（用 power_tree JSON）
@@ -191,4 +200,4 @@ flowchart LR
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖：4 个脚本的典型用例/边界用例/失败例、严格 JSON 解析（拒绝 `NaN`/`Infinity`）、`--design` 覆盖、CLI 缺参错误、YAML 输入、文档引用完整性等。
+测试覆盖：案例库检索及 4 个工程脚本的典型用例/边界用例/失败例、严格 JSON 解析（拒绝 `NaN`/`Infinity`）、`--design` 覆盖、CLI 缺参错误、YAML 输入、文档引用完整性等。

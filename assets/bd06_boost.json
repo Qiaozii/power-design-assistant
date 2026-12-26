@@ -1,0 +1,13 @@
+{
+  "topology": "boost",
+  "vin": 3.3,
+  "vin_min": 3,
+  "vin_max": 5,
+  "vout": 9,
+  "iout": 3,
+  "eff": 0.9,
+  "fsw": 600,
+  "l_uh": 1,
+  "esr_mohm": 5,
+  "cout_uf": 100
+}

@@ -287,7 +287,7 @@ class TestSmps(unittest.TestCase):
         self.assertAlmostEqual(res["result"]["L_uh"], 5.1, places=2)
         proc2, res2 = self._run_json("ibb", "--topology", "ibb", "--vin", "5", "--vout", "5", "--iout", "1", "--fsw", "500")
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
-        self.assertAlmostEqual(res2["result"]["D"], (5 * 0.9) / (5 * 0.9 + 5), places=3)
+        self.assertAlmostEqual(res2["result"]["D"], 5 / (5 * 0.9 + 5), places=3)
         self.assertAlmostEqual(res2["result"]["v_sw_v"], 10.0, places=6)
 
     def test_boost_impossible_fails(self):

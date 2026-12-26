@@ -6,7 +6,7 @@
     python pdn_decoupling.py assets/pdn_example.json --suggest
     python pdn_decoupling.py assets/pdn_example.json --json out/pdn.json
 
-仅依赖 Python 3 标准库。退出码: 0 = 无 FAIL；1 = 存在 FAIL；2 = 输入错误。
+仅依赖 Python 3 标准库。退出码: 0 = 无 FAIL；1 = FAIL 或数据校验错误；2 = 用法错误或异常。
 """
 from __future__ import annotations
 
@@ -87,12 +87,15 @@ def prep_caps(caps: list[dict]) -> list[dict]:
     out = []
     for c in caps:
         derate = float(c.get("derate_pct", 0.0)) / 100.0
-        c_eff = float(c.get("c_uf", 0.0)) * 1e-6 * max(1.0 - derate, 1e-6)
+        c_eff = float(c.get("c_uf", 0.0)) * 1e-6 * (1 - derate)
         esr = float(c.get("esr_mohm", 0.0)) * 1e-3
-        l_eff = (float(c.get("esl_nh", 0.0)) + float(c.get("mount_nh", 0.0))) * 1e-9
-        count = int(c.get("count", 1))
-        if count < 1 or c_eff <= 0:
-            continue
+        esl = float(c.get("esl_nh", 0.0))
+        mount = float(c.get("mount_nh", 0.0))
+        l_eff = (esl + mount) * 1e-9
+        count = c.get("count", 1)
+        if (type(count) is not int or count < 1 or not 0 <= derate < 1 or c_eff <= 0
+                or not all(math.isfinite(x) and x >= 0 for x in (c_eff, esr, esl, mount))):
+            raise SystemExit(f"无效电容 {c.get('name', 'cap')}，检查数量、容值、ESR/ESL、安装电感和降额 [0,100)%")
         out.append(
             {
                 "name": c.get("name", "cap"),
@@ -127,6 +130,8 @@ def z_pdn(f: float, caps: list[dict], r_vrm: float, l_vrm: float, bw_hz: float |
     y = 1.0 / zv if abs(zv) > 0 else 1e9
     for c in caps:
         zg = z_group(f, c)
+        if not zg:
+            return 0j
         y += 1.0 / zg
     return 1.0 / y
 
@@ -138,12 +143,12 @@ def log_grid(f0: float, f1: float, ppd: int) -> list[float]:
 
 def sweep_metrics(caps: list[dict], r_vrm: float, l_vrm: float, f0: float, f1: float, ppd: int,
                   band: tuple[float, float], bw_hz: float | None = None) -> dict:
-    fs = log_grid(f0, f1, ppd)
+    fs = sorted({f for f in log_grid(f0, f1, ppd) if f <= f1} | {f0, f1, *band})
     zmag = [abs(z_pdn(f, caps, r_vrm, l_vrm, bw_hz)) for f in fs]
     b0, b1 = band
     in_band = [(f, z) for f, z in zip(fs, zmag) if b0 <= f <= b1]
-    if not in_band:
-        in_band = list(zip(fs, zmag))
+    if not f0 <= b0 < b1 <= f1:
+        raise SystemExit("eval_band_hz 必须在扫频范围内且递增")
     fmax, zmax = max(in_band, key=lambda tz: tz[1])
     # 局部峰值
     peaks = []
@@ -188,48 +193,49 @@ def fft(a: list[complex], invert: bool = False) -> None:
 
 
 def step_response(caps: list[dict], r_vrm: float, l_vrm: float, i_step: float,
-                  span_us: float = 100.0, n: int = 32768, bw_hz: float | None = None) -> dict:
-    """对 Z_PDN(f) 均匀采样 -> 逆 FFT 冲激响应 -> 累积得阶跃响应（单位 Ω）。"""
+                  span_us: float = 100.0, n: int = 32768, bw_hz: float | None = None,
+                  rise_ns: float = 0.0) -> dict:
+    """周期性梯形负载的频域卷积。正的 Z·ΔI 表示负载上升时电源轨跌落。"""
     n = 1 << max(8, int(math.ceil(math.log2(max(n, 256)))))
     span = float(span_us) * 1e-6
     df = 1.0 / span
     dt = span / n
-    spec = [0j] * n
-    spec[0] = complex(r_vrm, 0.0)  # DC: 电容开路，只剩 VRM 电阻
     half = n // 2
+    rise = rise_ns * 1e-9
+    if not 0 <= rise < span / 4:
+        raise SystemExit("step_rise_ns 必须小于四分之一个 FFT 周期")
+    # 一半周期加载、一半卸载，避免把末端卸载当成上升沿的响应。
+    ramp = [complex(min(1, k * dt / rise) if rise else 1) for k in range(half)]
+    spec = ramp + [1 - x for x in ramp]
+    fft(spec)
+    spec[0] *= r_vrm
     for k in range(1, half):
-        f = k * df
-        spec[k] = z_pdn(f, caps, r_vrm, l_vrm, bw_hz)
+        spec[k] *= z_pdn(k * df, caps, r_vrm, l_vrm, bw_hz)
         spec[n - k] = spec[k].conjugate()
-    spec[half] = complex(abs(z_pdn(half * df, caps, r_vrm, l_vrm, bw_hz)), 0.0)
+    spec[half] *= z_pdn(half * df, caps, r_vrm, l_vrm, bw_hz).real
     fft(spec, invert=True)
-    s: list[float] = []
-    acc = 0.0
-    for k in range(n):
-        acc += spec[k].real
-        s.append(acc)
-    final = s[-1]
-    # 峰值下垂（负向最大）与过冲
-    i_min = min(range(n), key=lambda i: s[i])
-    droop_ohm = -s[i_min]
-    i_max = max(range(n), key=lambda i: s[i])
-    overshoot_ohm = max(0.0, s[i_max])
-    v_peak_droop = i_step * droop_ohm * 1e3  # mV
-    v_overshoot = i_step * overshoot_ohm * 1e3
+    # 仅取加载后首个四分之一周期，留出换向前的保护时窗，避免截带泄漏。
+    window = n // 4
+    s = [v.real for v in spec[:window]]
+    final = r_vrm
+    i_peak = max(range(window), key=s.__getitem__)
+    droop_ohm = max(0.0, s[i_peak])
+    v_peak_droop = i_step * droop_ohm * 1e3
+    v_overshoot = i_step * max(0.0, -min(v.real for v in spec[half:half + window])) * 1e3
     v_final = i_step * final * 1e3
-    t_peak_us = i_min * dt * 1e6
+    t_peak_us = i_peak * dt * 1e6
     # 建立时间：最后一次偏离终值超过峰值 5%
     tol = max(0.05 * droop_ohm, 1e-9)
     settle_idx = 0
-    for k in range(n - 1, -1, -1):
+    for k in range(window - 1, -1, -1):
         if abs(s[k] - final) > tol:
             settle_idx = k
             break
-    exceeds = settle_idx > 0.95 * n
+    exceeds = settle_idx > 0.95 * window
     t_settle_us = None if exceeds else settle_idx * dt * 1e6
     # 振铃频率：过终值交点的平均频率（取峰后）
     crossings = []
-    for k in range(i_min + 1, n - 1):
+    for k in range(i_peak + 1, window - 1):
         a = s[k] - final
         b = s[k + 1] - final
         if a == 0 or (a < 0) != (b < 0):
@@ -247,6 +253,7 @@ def step_response(caps: list[dict], r_vrm: float, l_vrm: float, i_step: float,
         "t_settle_us": t_settle_us,
         "settle_exceeds_window": exceeds,
         "f_ring_hz": f_ring,
+        "step_rise_ns": rise_ns,
         "n": n,
         "dt": dt,
         "df": df,
@@ -257,10 +264,10 @@ def analyze(cfg: dict, do_suggest: bool = False) -> dict:
     rail = cfg.get("rail", "rail")
     v_nom = float(cfg.get("v_nom", 0.0))
     i_step = float(cfg.get("i_step", 0.0))
-    if i_step <= 0:
+    if not math.isfinite(i_step) or i_step <= 0:
         raise SystemExit("i_step 必须 > 0")
     tran_budget_mv = float(cfg.get("transient_budget_mv", 0.0))
-    if tran_budget_mv <= 0:
+    if not math.isfinite(tran_budget_mv) or tran_budget_mv <= 0:
         raise SystemExit("transient_budget_mv 必须 > 0")
     ripple_budget_mv = cfg.get("ripple_budget_mv")
     z_target = (tran_budget_mv * 1e-3) / i_step
@@ -282,6 +289,10 @@ def analyze(cfg: dict, do_suggest: bool = False) -> dict:
     span_us = float(sr_cfg.get("span_us", 100.0))
     fft_points = int(sr_cfg.get("fft_points", 32768))
 
+    rise_ns = float(cfg.get("step_rise_ns", sr_cfg.get("rise_ns", 0)))
+    if (not all(math.isfinite(x) and x >= 0 for x in (r_vrm, l_vrm, bw_hz or 0, span_us, f1))
+            or not (0 < f0 < f1 and span_us > 0 and ppd > 0 and fft_points > 0)):
+        raise SystemExit("检查 VRM 参数、扫频范围和 FFT 时窗")
     checks: list[dict] = []
     i_load_max = cfg.get("i_load_max")
     if i_load_max is not None and i_step > float(i_load_max):
@@ -292,8 +303,6 @@ def analyze(cfg: dict, do_suggest: bool = False) -> dict:
         add_check(checks, "ok", "PDN 阻抗(全频段峰值)", f"max|Z| = {base['z_max']*1e3:.2f} mΩ @ {eng(base['f_max'],'Hz')} ≤ 0.7×Z_target ({z_target*1e3:.2f} mΩ)，含 ≥3 dB 余量")
     elif z_ratio <= 1.0:
         add_check(checks, "ok", "PDN 阻抗(全频段峰值)", f"max|Z| = {base['z_max']*1e3:.2f} mΩ @ {eng(base['f_max'],'Hz')} ≤ Z_target ({z_target*1e3:.2f} mΩ)")
-    elif z_ratio <= 1.2:
-        add_check(checks, "warn", "PDN 阻抗(全频段峰值)", f"max|Z| = {base['z_max']*1e3:.2f} mΩ @ {eng(base['f_max'],'Hz')} 超 Z_target {z_ratio*100-100:.0f}%")
     else:
         add_check(checks, "fail", "PDN 阻抗(全频段峰值)", f"max|Z| = {base['z_max']*1e3:.2f} mΩ @ {eng(base['f_max'],'Hz')} > Z_target ({z_target*1e3:.2f} mΩ) × {z_ratio:.2f}")
 
@@ -301,15 +310,17 @@ def analyze(cfg: dict, do_suggest: bool = False) -> dict:
     over_peaks = [(f, z) for f, z in base["peaks"] if z > z_target]
     if over_peaks:
         desc = "; ".join(f"{eng(f,'Hz')}: {z*1e3:.1f} mΩ ({z/z_target:.1f}×)" for f, z in over_peaks[:4])
-        add_check(checks, "fail" if any(z > 1.2 * z_target for _, z in over_peaks) else "warn", "阻抗峰/反谐振", desc)
+        add_check(checks, "fail", "阻抗峰/反谐振", desc)
     else:
         add_check(checks, "ok", "阻抗峰/反谐振", f"关心频段内无超过 Z_target 的局部峰值（最高峰 {base['peaks'][0][1]*1e3:.1f} mΩ @ {eng(base['peaks'][0][0],'Hz') if base['peaks'] else '-'}）" if base["peaks"] else "无可识别峰值")
 
-    sr = step_response(caps, r_vrm, l_vrm, i_step, span_us, fft_points, bw_hz)
+    sr = step_response(caps, r_vrm, l_vrm, i_step, span_us, fft_points, bw_hz, rise_ns)
+    if rise_ns * 1e-9 < 4 * sr["dt"]:
+        add_check(checks, "warn", "时间分辨率", "上升沿未指定或不足 4 点，峰值依赖频率截断，需加密采样复核。")
+    if sr["settle_exceeds_window"]:
+        add_check(checks, "warn", "时窗", "分析窗内未充分建立，增大 span_us 并同比增大 fft_points 后复核。")
     if sr["v_peak_droop_mv"] <= tran_budget_mv:
         add_check(checks, "ok", "负载阶跃 Droop(FFT)", f"峰值 Droop = {sr['v_peak_droop_mv']:.1f} mV ≤ 预算 {tran_budget_mv:g} mV（ΔI={i_step:g} A）")
-    elif sr["v_peak_droop_mv"] <= 1.2 * tran_budget_mv:
-        add_check(checks, "warn", "负载阶跃 Droop(FFT)", f"峰值 Droop = {sr['v_peak_droop_mv']:.1f} mV 略超预算 {tran_budget_mv:g} mV (+{(sr['v_peak_droop_mv']/tran_budget_mv-1)*100:.0f}%)")
     else:
         add_check(checks, "fail", "负载阶跃 Droop(FFT)", f"峰值 Droop = {sr['v_peak_droop_mv']:.1f} mV > 预算 {tran_budget_mv:g} mV (×{sr['v_peak_droop_mv']/tran_budget_mv:.2f})")
 
@@ -334,26 +345,38 @@ def analyze(cfg: dict, do_suggest: bool = False) -> dict:
     if do_suggest:
         suggestions = suggest_caps(cfg, caps, cands_raw, r_vrm, l_vrm, f0, f1, ppd, band, z_target, bw_hz)
         suggestions["after"] = None
+        suggestions["replay_config"] = None
         if suggestions["added"]:
             # 用最终网络重算 FFT 阶跃与检查
             final_caps = suggestions["final_caps"]
             base2 = sweep_metrics(final_caps, r_vrm, l_vrm, f0, f1, ppd, band, bw_hz)
-            sr2 = step_response(final_caps, r_vrm, l_vrm, i_step, span_us, fft_points, bw_hz)
-            after_checks: list[dict] = []
+            sr2 = step_response(final_caps, r_vrm, l_vrm, i_step, span_us, fft_points, bw_hz, rise_ns)
+            after_checks = [c for c in checks if c["item"] in ("负载阶跃参数", "时间分辨率")]
+            if sr2["settle_exceeds_window"]:
+                add_check(after_checks, "warn", "时窗", "增补后未充分建立，需延长 FFT 时窗。")
             if base2["z_max"] <= z_target:
                 add_check(after_checks, "ok", "去耦重构后-阻抗", f"max|Z| = {base2['z_max']*1e3:.2f} mΩ ≤ Z_target（改善 {((1-base2['z_max']/base['z_max'])*100):.0f}%）")
-            elif base2["z_max"] <= 1.2 * z_target:
-                add_check(after_checks, "warn", "去耦重构后-阻抗", f"max|Z| = {base2['z_max']*1e3:.2f} mΩ 略高于 Z_target ({z_target*1e3:.2f} mΩ)")
             else:
                 add_check(after_checks, "fail", "去耦重构后-阻抗", f"max|Z| = {base2['z_max']*1e3:.2f} mΩ 仍高于 Z_target ({z_target*1e3:.2f} mΩ)，建议继续加电容/优化布局/加阻尼")
             if sr2["v_peak_droop_mv"] <= tran_budget_mv:
                 add_check(after_checks, "ok", "去耦重构后-Droop", f"峰值 Droop = {sr2['v_peak_droop_mv']:.1f} mV ≤ 预算 {tran_budget_mv:g} mV")
-            elif sr2["v_peak_droop_mv"] <= 1.2 * tran_budget_mv:
-                add_check(after_checks, "warn", "去耦重构后-Droop", f"峰值 Droop = {sr2['v_peak_droop_mv']:.1f} mV 略超预算 {tran_budget_mv:g} mV")
             else:
                 add_check(after_checks, "fail", "去耦重构后-Droop", f"峰值 Droop = {sr2['v_peak_droop_mv']:.1f} mV > 预算 {tran_budget_mv:g} mV")
             after_overall = "FAIL" if any(c["status"] == "fail" for c in after_checks) else ("WARN" if any(c["status"] == "warn" for c in after_checks) else "PASS")
-            checks.extend(after_checks)
+            # 原配置结论不受建议影响。按输入单位重建副本，保留安装电感及剩余可增补数量。
+            used = {a["name"]: a["count"] for a in suggestions["added"]}
+            replay = dict(cfg, capacitors=list(cfg["capacitors"]), candidates=[])
+            for raw in cands_raw:
+                added = used.get(raw.get("name", "cap"), 0)
+                if added:
+                    part = dict(raw, count=added)
+                    part.pop("max_add", None)
+                    replay["capacitors"].append(part)
+                candidate = dict(raw)
+                if "max_add" in candidate:
+                    candidate["max_add"] -= added
+                replay["candidates"].append(candidate)
+            suggestions["replay_config"] = replay
             suggestions["after"] = {
                 "z_max_ohm": base2["z_max"],
                 "f_max_hz": base2["f_max"],
@@ -387,7 +410,10 @@ def suggest_caps(cfg: dict, caps: list[dict], cands_raw: list[dict], r_vrm: floa
     max_add = {}
     for raw in cands_raw:
         name = raw.get("name", "cap")
-        max_add[name] = int(raw.get("max_add", 0)) or 10 ** 6
+        limit = raw.get("max_add", 10 ** 6)
+        if name in max_add or type(limit) is not int or limit < 0:
+            raise SystemExit("候选电容需名称唯一且 max_add 为非负整数")
+        max_add[name] = limit
     # 候选每次增加 1 颗
     for cand in cands:
         cand["count"] = 1
@@ -404,7 +430,7 @@ def suggest_caps(cfg: dict, caps: list[dict], cands_raw: list[dict], r_vrm: floa
             # 找到同型号组并 +1，或新增组
             found = False
             for c in trial:
-                if c["name"] == cand["name"] and abs(c["c_eff_f"] - cand["c_eff_f"]) < 1e-15 and abs(c["l_h"] - cand["l_h"]) < 1e-18:
+                if c["name"] == cand["name"] and c["esr_ohm"] == cand["esr_ohm"] and abs(c["c_eff_f"] - cand["c_eff_f"]) < 1e-15 and abs(c["l_h"] - cand["l_h"]) < 1e-18:
                     c["count"] += 1
                     found = True
                     break
@@ -474,12 +500,13 @@ def render(res: dict) -> str:
         out.append("    " + table(["频率", "|Z|(mΩ)", "相对Ztarget", "状态"], rows).replace("\n", "\n    "))
 
     sr = res["step"]
-    out.append("\n[4] 负载阶跃时域响应（Z_PDN 逆 FFT，理想电流阶跃，线性模型）")
+    out.append("\n[4] 负载阶跃时域响应（Z_PDN 逆 FFT，周期梯形电流，线性模型）")
     rows = [
+        ["上升时间", f"{sr['step_rise_ns']:g} ns", "每半周期切换一次负载"],
         ["峰值 Droop（下冲）", f"{sr['v_peak_droop_mv']:.1f} mV", f"预算 {res['transient_budget_mv']:g} mV"],
-        ["峰值过冲", f"{sr['v_overshoot_mv']:.1f} mV", ""],
+        ["卸载过冲", f"{sr['v_overshoot_mv']:.1f} mV", ""],
         ["峰值时间", f"{sr['t_peak_us']:.2f} µs", ""],
-        ["建立时间（偏离 <5% 峰值）", ("≥ FFT 窗口（未完全建立）" if sr.get("settle_exceeds_window") else f"{sr['t_settle_us']:.2f} µs"), ""],
+        ["建立时间（偏离 <5% 峰值）", ("≥ FFT 周期的 1/4（未完全建立）" if sr.get("settle_exceeds_window") else f"{sr['t_settle_us']:.2f} µs"), ""],
         ["稳态直流压降（VRM 电阻项）", f"{sr['v_final_mv']:.2f} mV", ""],
         ["振铃频率（估计）", (eng(sr["f_ring_hz"], "Hz") if sr["f_ring_hz"] else "-"), ""],
         ["FFT 设置", f"N={sr['n']}, dt={eng(sr['dt'],'s')}, df={eng(sr['df'],'Hz')}", ""],
@@ -498,7 +525,7 @@ def render(res: dict) -> str:
                 after = sg["after"]
                 rows = [
                     ["max|Z|", f"{sg['before_z_max']*1e3:.2f} mΩ", f"{after['z_max_ohm']*1e3:.2f} mΩ", f"{after['z_max_ohm']/zt:.2f}× Ztarget"],
-                    ["峰值 Droop", "-", f"{after['v_peak_droop_mv']:.1f} mV", f"预算 {res['transient_budget_mv']:g} mV"],
+                    ["峰值 Droop", f"{sr['v_peak_droop_mv']:.2f} mV", f"{after['v_peak_droop_mv']:.2f} mV", f"预算 {res['transient_budget_mv']:g} mV"],
                 ]
                 out.append("    增补前后对比:")
                 out.append("    " + table(["指标", "增补前", "增补后", "说明"], rows).replace("\n", "\n    "))
@@ -523,10 +550,27 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="PDN 去耦网络分析 + FFT 负载阶跃 + 去耦增补建议")
     ap.add_argument("input", help="PDN 配置 JSON 文件")
     ap.add_argument("--suggest", action="store_true", help="自动增补候选电容（贪心）")
+    ap.add_argument("--save-suggested", metavar="FILE", help="将增补方案另存为可重跑的输入 JSON，同时启用 --suggest")
     ap.add_argument("--json", dest="json_out", help="输出 JSON 结果文件")
     args = ap.parse_args(argv)
-    cfg = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    res = analyze(cfg, do_suggest=args.suggest)
+    paths = [Path(x).resolve() for x in (args.input, args.json_out, args.save_suggested) if x]
+    if len(set(paths)) != len(paths):
+        ap.error("输入、结果和增补配置需要使用不同文件名")
+    if args.save_suggested and Path(args.save_suggested).exists():
+        ap.error("增补配置文件已存在，请使用新文件名")
+    cfg = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
+    res = analyze(cfg, do_suggest=args.suggest or bool(args.save_suggested))
+    if args.save_suggested:
+        replay = res["suggestions"]["replay_config"]
+        if replay is not None:
+            dest = Path(args.save_suggested)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(replay, ensure_ascii=False, indent=2, allow_nan=False)
+            with dest.open("x", encoding="utf-8") as stream:
+                stream.write(payload)
+            print(f"增补方案已另存到 {dest}，请单独复算。")
+        else:
+            print("本次未增补，未创建配置文件。")
     print(render(res))
     if args.json_out:
         out = Path(args.json_out)

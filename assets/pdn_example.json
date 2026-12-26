@@ -40,7 +40,7 @@
       "count": 8
     },
     {
-      "name": "100nF 0201 C0G",
+      "name": "100nF 高频组（示意）",
       "c_uf": 0.1,
       "esr_mohm": 30.0,
       "esl_nh": 0.3,
@@ -88,7 +88,7 @@
   },
   "eval_band_hz": [1000, 100000000],
   "step_response": {
-    "span_us": 100,
+    "span_us": 400,
     "fft_points": 32768
   }
 }

@@ -9,7 +9,7 @@
     python smps_design.py --topology ldo --vin 5 --vout 3.3 --iout 0.5 --rth-ja 60 --ta 40
     python smps_design.py --design design.json
 
-仅依赖 Python 3 标准库。退出码: 0 = 无 FAIL；1 = 存在 FAIL；2 = 输入错误。
+仅依赖 Python 3 标准库。退出码: 0 = 无 FAIL；1 = FAIL 或数据校验错误；2 = 命令用法错误或异常。
 """
 from __future__ import annotations
 
@@ -118,12 +118,19 @@ def add_check(checks: list[dict], status: str, item: str, detail: str) -> None:
 def get_cfg(args: argparse.Namespace) -> dict:
     cfg: dict[str, Any] = {}
     if args.design:
-        cfg = json.loads(Path(args.design).read_text(encoding="utf-8"))
+        try:
+            cfg = json.loads(Path(args.design).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"读取设计文件失败 {exc}")
+        if not isinstance(cfg, dict):
+            raise SystemExit("设计文件必须为 JSON 对象")
     for k, v in vars(args).items():
-        if k in ("design",):
+        if k in ("design", "json_out"):
             continue
         if v is not None:
             cfg[k] = v
+    if "fsw_khz" in cfg:
+        cfg.setdefault("fsw", cfg.pop("fsw_khz"))
     return cfg
 
 
@@ -149,32 +156,33 @@ def design_smps(cfg: dict) -> dict:
     if esr < 0:
         raise SystemExit("esr_mohm 不能为负")
 
-    # --- 占空比 ---
+    # CCM 初算。Boost/IBB 的效率为扣除显式 Vf 后的剩余效率，避免重复计损。
     if topo == "buck":
-        if vout >= vin:
-            add_check(checks, "fail", "拓扑可行性", f"Vout {vout} V ≥ Vin {vin} V，不能使用 Buck（需 Buck-Boost/Boost）")
         D = (vout + vf) / (vin + vf)
         il_avg = iout
-    elif topo == "boost":
-        D = 1.0 - (vin * eff) / vout if vout > 0 else 0.0
-        if D <= 0:
-            add_check(checks, "fail", "拓扑可行性", f"Vin×η = {vin*eff:.3g} V ≥ Vout {vout} V，不能使用 Boost（需 Buck-Boost）")
-            D = 0.01
-        il_avg = iout * vout / (eff * vin)
-    elif topo == "ibb":
-        D = (vout + vf) * eff / (vin * eff + vout + vf)
-        il_avg = iout * (1.0 + vout / (eff * vin))
+    elif topo in ("boost", "ibb"):
+        D = (1 - vin * eff / (vout + vf) if topo == "boost"
+             else (vout + vf) / (vin * eff + vout + vf))
+        il_avg = iout / (1 - D)
+        notes.append(f"η={eff:g}，Vf={vf:g} V。若效率已含整流损耗，设 Vf=0。用 CCM 初估，另查尖峰和耐压。")
     else:
         raise SystemExit(f"未知 topology: {topo}")
-    D = min(max(D, 0.0), 0.999)
-    if topo in ("boost", "ibb") and D > 0.5:
-        add_check(checks, "warn", "占空比", f"D = {D:.3f} > 0.5：电流模式需检查斜坡补偿，导通/纹波应力较大")
+    if not 0 < D < 1:
+        raise SystemExit("占空比超出 (0,1)，请核对拓扑与单位")
+    if D > 0.5:
+        add_check(checks, "warn", "占空比", f"D = {D:.3f} > 0.5：峰值电流模式需检查斜坡补偿")
     else:
         add_check(checks, "ok", "占空比", f"D = {D:.4f}")
+    ton_ns, toff_ns = D * 1e9 / fsw, (1 - D) * 1e9 / fsw
+    for key, width, tag in (("ton_min_ns", ton_ns, "导通"), ("toff_min_ns", toff_ns, "关断")):
+        if key in cfg:
+            limit = float(cfg[key])
+            add_check(checks, "fail" if width < limit else "ok", "最小" + tag + "时间",
+                      f"需求 {width:.3f} ns，器件下限 {limit:g} ns（固定频率）")
 
     # --- 电感 ---
     if topo == "buck":
-        l_req = vout * (1.0 - D) / (r_target * iout * fsw)
+        l_req = (vin - vout) * D / (r_target * iout * fsw)
     elif topo == "boost":
         l_req = vin * D / (r_target * il_avg * fsw)
     else:
@@ -189,7 +197,7 @@ def design_smps(cfg: dict) -> dict:
         L = round_up_series(l_req, E24)
         notes.append(f"电感未指定，按纹波比 {r_target:.2g} 需求 {eng(l_req, 'H')} 向上取 E24 标准值 {eng(L, 'H')}")
     if topo == "buck":
-        d_il = vout * (1.0 - D) / (L * fsw)
+        d_il = (vin - vout) * D / (L * fsw)
     else:
         d_il = vin * D / (L * fsw)
     ripple_ratio = d_il / (iout if topo == "buck" else il_avg)
@@ -209,27 +217,25 @@ def design_smps(cfg: dict) -> dict:
         iout_crit = d_il / 2.0
     else:
         iout_crit = d_il / 2.0 * (1.0 - D)
-    if iout < iout_crit:
-        add_check(checks, "warn", "CCM/DCM", f"负载 {iout:g} A < 临界电流 {iout_crit:.3g} A：轻载进入 DCM，需确认控制模式（FPWM/PFM）与环路")
+    if iout <= iout_crit:
+        add_check(checks, "warn", "CCM/DCM", f"负载 {iout:g} A ≤ 临界电流 {iout_crit:.3g} A：CCM 假设待核实，需确认控制模式（FPWM/PFM）与环路")
     else:
         add_check(checks, "ok", "CCM/DCM", f"临界电流 {iout_crit:.3g} A，额定负载处于 CCM")
 
-    # 电流/电压应力
-    if topo == "buck":
-        i_sw_rms, i_rect_rms = irms * math.sqrt(D), irms * math.sqrt(1 - D)
-        v_sw = vin
-        cin_rms = iout * math.sqrt(D * (1 - D))
-        cout_rms = d_il / math.sqrt(12.0)
-    elif topo == "boost":
-        i_sw_rms, i_rect_rms = irms * math.sqrt(D), irms * math.sqrt(1 - D)
-        v_sw = vout
-        cin_rms = d_il / math.sqrt(12.0)
-        cout_rms = iout * math.sqrt(D / (1 - D)) if D < 1 else float("inf")
-    else:
-        i_sw_rms, i_rect_rms = irms * math.sqrt(D), irms * math.sqrt(1 - D)
-        v_sw = vin + vout
-        cin_rms = irms * math.sqrt(D * (1 - D))
-        cout_rms = iout * math.sqrt(D / (1 - D)) if D < 1 else float("inf")
+    # 脉冲电流的均方值减去直流分量平方，含三角纹波方差。
+    i_sw_rms, i_rect_rms = irms * math.sqrt(D), irms * math.sqrt(1 - D)
+    v_sw = {"buck": vin + vf, "boost": vout + vf, "ibb": vin + vout + vf}[topo]
+    var = d_il ** 2 / 12
+    cin_rms = math.sqrt(var if topo == "boost" else il_avg ** 2 * D * (1 - D) + D * var)
+    cout_rms = math.sqrt(var if topo == "buck" else iout ** 2 * D / (1 - D) + (1 - D) * var)
+    if "ilim_min" in cfg:
+        limit = float(cfg["ilim_min"])
+        add_check(checks, "fail" if ipk >= limit else "ok", "峰值限流",
+                  f"稳态峰值 {ipk:.4g} A，保证的最小峰值限流 {limit:g} A，余量 {limit-ipk:.4g} A")
+    if "ilim_max" in cfg and "isat" in cfg:
+        margin = float(cfg["isat"]) - float(cfg["ilim_max"])
+        add_check(checks, "fail" if margin < 0 else "ok", "限流与饱和",
+                  f"Isat − 最大峰值限流 = {margin:.4g} A，另核对限流延迟过冲、温度和偏置曲线")
 
     # --- 输出电容 / 纹波 / 瞬态 Droop 需求 ---
     ripple_mv = cfg.get("ripple_mv")
@@ -247,7 +253,16 @@ def design_smps(cfg: dict) -> dict:
         coeff_cap = d_il / (8.0 * fsw)  # ΔV_cap = coeff_cap / C
     else:
         coeff_cap = iout * D / fsw
-    esr_drop = d_il * esr
+    # TI SLVA372D §7、SLVA721A 表 3。关断换流时输出支路电流从零跃至 Ipk。
+    esr_drop = (d_il if topo == "buck" else ipk) * esr
+    if topo != "buck" and ivalley < iout:
+        # 关断后段二极管电流低于 Iout，补计额外的三角形电荷缺口。
+        coeff_cap += (1 - D) * (iout - ivalley) ** 2 / (2 * d_il * fsw)
+    if topo != "buck" and step_a:
+        add_check(checks, "warn", "瞬态模型", "Boost/IBB 仅给电荷量级，未计 RHP 零点和关断供能窗口，需开关仿真。")
+    if step_a and "fc_khz" not in cfg:
+        notes.append(f"未给 fc，按 fsw/10={fc/1e3:g} kHz 初估，需复核实际带宽。")
+
     cout_uf = None
     c_req = None
     c_req_tran = None
@@ -290,20 +305,26 @@ def design_smps(cfg: dict) -> dict:
 
     req_candidates = [c for c in (c_req, c_req_tran) if c]
     if c_user is not None:
+        # 区分计算出的容量门槛与实际配置是否满足。
+        for check in checks:
+            need = {"输出电容需求(纹波)": c_req, "输出电容需求(瞬态)": c_req_tran}.get(check["item"])
+            if need is not None:
+                check["detail"] += f"，给定有效值 {float(c_user):g} µF"
+                if float(c_user) * 1e-6 < need * (1 - 1e-12):
+                    check["status"] = "fail" if "纹波" in check["item"] or dv_budget_mv is not None else "warn"
         cout_uf = float(c_user)
     elif req_candidates:
         cout_uf = round_up_series(max(req_candidates), E24) * 1e6
         notes.append(f"输出电容未指定，按纹波/瞬态需求反算并向上取 E24 标准值 {cout_uf:g} µF")
     else:
         cout_uf = 47.0
+        notes.append("47 µF 为未给容量且无法反算时的占位值，须按芯片稳定范围和有效容量选取。")
     C = cout_uf * 1e-6
-    if ripple_mv is not None and C > 0:
-        ripple = coeff_cap / C + esr_drop
+    ripple = coeff_cap / C + esr_drop
+    if ripple_mv is not None:
         budget = float(ripple_mv) * 1e-3
-        if ripple > budget * 1.2:
+        if ripple > budget * (1 + 1e-12):
             add_check(checks, "fail", "输出纹波", f"ΔVpp = {ripple*1e3:.2f} mV > 预算 {float(ripple_mv):g} mV（C={cout_uf:g} µF）")
-        elif ripple > budget:
-            add_check(checks, "warn", "输出纹波", f"ΔVpp = {ripple*1e3:.2f} mV 略超预算 {float(ripple_mv):g} mV（C={cout_uf:g} µF）")
         else:
             add_check(checks, "ok", "输出纹波", f"ΔVpp ≈ {ripple*1e3:.2f} mV ≤ 预算 {float(ripple_mv):g} mV（C={cout_uf:g} µF）")
 
@@ -319,7 +340,7 @@ def design_smps(cfg: dict) -> dict:
         else:
             add_check(checks, "fail", "电感饱和电流", f"Isat {float(isat):g} A / Ipk {ipk:.3g} A = {ratio:.2f} (<1.15，有饱和风险)")
     else:
-        add_check(checks, "ok", "电感饱和电流(需求)", f"未指定 Isat，选型要求 Isat ≥ {isat_req:.3g} A (Ipk×1.3)")
+        notes.append(f"未指定 Isat，无法验证饱和裕量。请按选型表的最大需求复核限流与温升。")
 
     # --- 瞬态 Droop 估算 ---
     if step_a:
@@ -333,10 +354,8 @@ def design_smps(cfg: dict) -> dict:
         )
         if dv_budget_mv is not None:
             b = float(dv_budget_mv) * 1e-3
-            if droop > b * 1.2:
+            if droop > b * (1 + 1e-12):
                 add_check(checks, "fail", "负载阶跃 Droop", detail + f" > 预算 {float(dv_budget_mv):g} mV")
-            elif droop > b:
-                add_check(checks, "warn", "负载阶跃 Droop", detail + f" 略超预算 {float(dv_budget_mv):g} mV")
             else:
                 add_check(checks, "ok", "负载阶跃 Droop", detail + f" ≤ 预算 {float(dv_budget_mv):g} mV")
         else:
@@ -351,11 +370,18 @@ def design_smps(cfg: dict) -> dict:
     # --- 反馈分压 ---
     vref = float(cfg.get("vref", 0.8))
     rbot_k = float(cfg.get("rbot_kohm", 10.0))
+    if topo == "ibb":
+        notes.append("分压仅适用以负输出为本地地、FB 检测正幅值的浮地 Buck。专用负反馈脚须重算，勿照抄。")
+    if "vref" not in cfg:
+        notes.append("分压假设 Vref=0.8 V，固定输出或不同反馈结构请忽略。")
     rtop_ideal = rbot_k * (vout / vref - 1.0)
     rtop_std = nearest_series(rtop_ideal, E96)
     vout_set = vref * (1.0 + rtop_std / rbot_k)
     verr = (vout_set - vout) / vout * 100.0
-    if abs(verr) <= 1.0:
+    if rtop_ideal < 0:
+        rtop_std = vout_set = None
+        add_check(checks, "warn", "反馈分压", "Vref > Vout，常规分压不可实现，请确认基准或反馈接法。")
+    elif abs(verr) <= 1.0:
         add_check(checks, "ok", "反馈分压", f"Rbot={rbot_k:g}kΩ, Rtop={rtop_std:g}kΩ(E96) → {vout_set:.4g} V ({verr:+.2f}%)")
     elif abs(verr) <= 2.0:
         add_check(checks, "warn", "反馈分压", f"E96 取整误差 {verr:+.2f}%（可并联/改 Rbot 改善）")
@@ -381,6 +407,7 @@ def design_smps(cfg: dict) -> dict:
         "l_uh": L * 1e6,
         "l_req_uh": l_req * 1e6,
         "isat_req_a": isat_req,
+        "isat_meets_steady_target": isat is not None and float(isat) >= isat_req,
         "irms_a": irms,
         "i_sw_rms_a": i_sw_rms,
         "i_rect_rms_a": i_rect_rms,
@@ -399,28 +426,31 @@ def design_smps(cfg: dict) -> dict:
 
     rows = [
         ["拓扑", "-", topo],
-        ["占空比 D", "buck: Vout/Vin；boost: 1−Vin·η/Vout；ibb: Vout·η/(Vin·η+Vout)", f"{D:.4f}"],
+        ["占空比 D", "buck: (Vo+Vf)/(Vin+Vf)；boost: 1−Vin·η/(Vo+Vf)；ibb: (Vo+Vf)/(Vin·η+Vo+Vf)", f"{D:.4f}"],
         ["输出/电感平均电流", "Iout（buck）/ I_L（boost,ibb）", f"{il_avg:.4g} A (Iout={iout:g} A)"],
         ["电感量 L", "按纹波比 r 计算", f"{eng(L, 'H')}（需求 {eng(l_req, 'H')}）"],
-        ["电感纹波 ΔIL", "buck: Vout(1−D)/(L·fsw)；boost/ibb: Vin·D/(L·fsw)", f"{d_il:.4g} A（{ripple_ratio*100:.1f}%）"],
+        ["电感纹波 ΔIL", "buck: (Vin−Vout)D/(L·fsw)；boost/ibb: Vin·D/(L·fsw)", f"{d_il:.4g} A（{ripple_ratio*100:.1f}%）"],
         ["峰值/谷值电流", "I_L ± ΔIL/2", f"{ipk:.4g} / {ivalley:.4g} A"],
         ["电感有效值 Irms", "√(I_L² + ΔIL²/12)", f"{irms:.4g} A"],
         ["开关/整流有效值", "Irms·√D / Irms·√(1−D)", f"{i_sw_rms:.4g} / {i_rect_rms:.4g} A"],
-        ["开关电压应力", "buck: Vin；boost: Vout；ibb: Vin+Vout", f"{v_sw:g} V"],
+        ["开关电压应力", "buck: Vin+Vf；boost: Vout+Vf；ibb: Vin+Vout+Vf", f"{v_sw:g} V"],
         ["输入电容 RMS", "见参考文档", f"{cin_rms:.4g} A"],
         ["输出电容 RMS", "见参考文档", f"{cout_rms:.4g} A"],
         ["输出电容 Cout", "按纹波预算反算/给定", f"{cout_uf:.4g} µF" + (f"（需求 {c_req*1e6:.3g} µF）" if c_req else "")],
-        ["输出纹波 ΔVpp", "ΔIL/(8fswC)+ΔIL·ESR（buck）；Iout·D/(fswC)+ΔIL·ESR", (f"{ripple*1e3:.2f} mV" if ripple is not None else "未给纹波预算")],
+        ["输出纹波 ΔVpp", "ΔIL/(8fswC)+ΔIL·ESR（buck）；Q/C+Ipk·ESR（boost/ibb）", (f"{ripple*1e3:.2f} mV" if ripple is not None else "未给纹波预算")],
         ["饱和电流需求", "Ipk × 1.3", f"≥ {isat_req:.4g} A"],
-        ["反馈分压", "Vout=Vref(1+Rtop/Rbot)", f"Rtop={rtop_std:g} kΩ, Rbot={rbot_k:g} kΩ → {vout_set:.4g} V ({verr:+.2f}%)"],
+        ["反馈分压", "Vout=Vref(1+Rtop/Rbot)", f"Rtop={rtop_std:g} kΩ, Rbot={rbot_k:g} kΩ → {vout_set:.4g} V ({verr:+.2f}%)" if rtop_std is not None else "待核对反馈结构"],
     ]
     if droop is not None:
-        rows.append(["负载阶跃 Droop 估计", "ΔI·ESR + max(ΔI/(2πfcC), ½ΔI²L/((Vin−Vout)C))", f"{droop*1e3:.1f} mV"])
+        rows.append(["负载阶跃 Droop 估计", "ΔI·ESR + max(ΔI/(2πfcC), ½ΔI·t_slew/C)", f"{droop*1e3:.1f} mV"])
 
     return {
         "tool": "smps_design",
         "schema_version": "1.0",
         "topology": topo,
+        "assumptions": {"eff": eff if topo != "buck" else None, "diode_vf": vf,
+                        "esr_mohm": esr * 1000, "vref": vref, "fc_khz": fc/1000 if step_a else None,
+                        "cout_placeholder": not req_candidates and c_user is None},
         "inputs": cfg,
         "rows": rows,
         "recommendations": recs,
@@ -437,6 +467,12 @@ def design_smps(cfg: dict) -> dict:
         "result": {
             "D": D,
             "fsw_khz": fsw_khz,
+            "il_avg_a": il_avg,
+            "iout_crit_a": iout_crit,
+            "ton_ns": ton_ns,
+            "toff_ns": toff_ns,
+            "ripple_esr_mv": esr_drop * 1e3,
+            "ripple_cap_mv": coeff_cap / C * 1e3,
             "L_uh": L * 1e6,
             "delta_i_a": d_il,
             "ripple_ratio": ripple_ratio,
@@ -474,13 +510,15 @@ def design_ldo(cfg: dict) -> dict:
     if vout >= vin_min:
         add_check(checks, "fail", "拓扑可行性", f"Vout {vout} V ≥ Vin_min {vin_min} V，LDO 无法稳压")
     headroom = vin_min - vout
-    if headroom * 1e3 < dropout_mv:
+    if headroom * 1e3 + 1e-9 < dropout_mv:
         add_check(checks, "fail", "压差(dropout)", f"Vin_min−Vout = {headroom*1e3:.0f} mV < dropout {dropout_mv:g} mV")
     else:
         add_check(checks, "ok", "压差(dropout)", f"Vin_min−Vout = {headroom*1e3:.0f} mV ≥ {dropout_mv:g} mV")
 
-    ploss = (vin - vout) * iout + vin * iq
-    eff = vout / vin
+    vin_hot = float(cfg.get("vin_max", vin))
+    ploss = (vin_hot - vout) * iout + vin_hot * iq
+    eff = vout * iout / (vin * (iout + iq))
+    iout_thermal = None
     tj = None
     if rth is not None:
         tj = ta + ploss * float(rth)
@@ -491,8 +529,8 @@ def design_ldo(cfg: dict) -> dict:
             add_check(checks, "warn", "结温", f"Tj {tj:.1f} °C，距 Tj_max 仅 {margin:.1f} °C")
         else:
             add_check(checks, "ok", "结温", f"Tj {tj:.1f} °C，余量 {margin:.1f} °C")
-        iout_thermal = (tj_max - ta) / float(rth) / max(vin - vout, 1e-9)
-        add_check(checks, "ok", "热限制电流", f"该封装/散热下理论最大 Iout ≈ {iout_thermal:.3g} A")
+        iout_thermal = max(0, ((tj_max - ta) / float(rth) - vin_hot * iq) / (vin_hot - vout))
+        add_check(checks, "fail" if iout > iout_thermal + 1e-12 else "ok", "热限制电流", f"该封装/散热下理论最大 Iout ≈ {iout_thermal:.3g} A")
     if ploss > 0.5:
         add_check(checks, "warn", "效率/拓扑提醒", f"LDO 损耗 {ploss:.3g} W 较大（η={eff*100:.0f}%），评估改用 Buck 或降低 Vin−Vout")
     else:
@@ -500,8 +538,8 @@ def design_ldo(cfg: dict) -> dict:
 
     rows = [
         ["拓扑", "-", "LDO"],
-        ["功耗", "(Vin−Vout)·Iout + Vin·Iq", f"{ploss:.4g} W"],
-        ["效率", "Vout/Vin", f"{eff*100:.1f}%"],
+        ["功耗", "(Vin_max−Vout)·Iout + Vin_max·Iq", f"{ploss:.4g} W"],
+        ["效率", "标称 Vout·Iout/[Vin·(Iout+Iq)]", f"{eff*100:.1f}%"],
         ["压差余量", "Vin_min − Vout", f"{headroom*1e3:.0f} mV"],
         ["结温", "Ta + Ploss·RθJA", (f"{tj:.1f} °C" if tj is not None else "未给 --rth-ja")],
         ["输入端电容", "按 datasheet 推荐（常见 1–10 µF）", "待 datasheet"],
@@ -513,7 +551,8 @@ def design_ldo(cfg: dict) -> dict:
         "efficiency": eff,
         "headroom_mv": headroom * 1e3,
         "tj": tj,
-        "iout_max_thermal": ((tj_max - ta) / float(rth) / max(vin - vout, 1e-9)) if rth is not None else None,
+        "iout_max_thermal": iout_thermal,
+        "vin_hot_v": vin_hot,
     }
     return {
         "tool": "smps_design",
@@ -523,7 +562,8 @@ def design_ldo(cfg: dict) -> dict:
         "rows": rows,
         "recommendations": recs,
         "checks": checks,
-        "notes": [],
+        "notes": [f"热估算取 {vin_hot:g} V，压差取 {vin_min:g} V，效率取 {vin:g} V。"
+                  f"Iq={iq*1e3:g} mA，dropout={dropout_mv:g} mV，未指定时为示意值。"],
         "result": dict(recs),
     }
 
@@ -541,7 +581,13 @@ def render(res: dict) -> str:
     out.append("\n[1] 计算结果")
     out.append(table(["项目", "公式/说明", "结果"], res["rows"]))
 
-    if res["topology"] != "ldo":
+    if res.get("corners"):
+        out.append("\n[输入角点] 同一套元件")
+        out.append(table(["Vin/V", "D", "Ipk/A", "纹波/mV", "跌落/mV", "ton/ns", "toff/ns"],
+                         [[f"{c[k]:.5g}" if c[k] is not None else "-" for k in
+                           ("vin", "D", "i_peak_a", "ripple_mv", "droop_mv", "ton_ns", "toff_ns")]
+                          for c in res["corners"]]))
+    if res["topology"] != "ldo" and res["recommendations"]:
         r = res["recommendations"]
         out.append("\n[2] 选型需求建议（待结合 datasheet 规格书确认）")
         c_req_txt = f"纹波需求 {r['cout_req_uf']:.3g} µF" if r.get("cout_req_uf") is not None else ""
@@ -553,13 +599,13 @@ def render(res: dict) -> str:
             ["电感 Irms", f"≥ {r['irms_a']:.3g} A（留温升余量）"],
             ["输入电容 RMS", f"≥ {r['cin_rms_a']:.3g} A（耐压 ≥ {r['cin_vrating_min']} V）"],
             ["输出电容", f"选定 {res['cout_uf']:.4g} µF（有效容值；{c_note}；耐压 ≥ {r['cout_vrating_min']} V，RMS ≥ {r['cout_rms_a']:.3g} A）"],
-            ["开关管", f"I ≥ {res['i_peak']:.3g} A, Vds ≥ {r['v_sw']:g} V（留 20–30% 余量）"],
-            ["整流管(异步)", f"I ≥ {res['i_peak']:.3g} A, Vr ≥ {r['v_sw']:g} V"],
-            ["反馈分压", f"Rtop={r['rtop_k']:g} kΩ, Rbot={r['rbot_k']:g} kΩ（{r['vout_set']:.4g} V）"],
+            ["开关管", f"I ≥ {r['isat_req_a']/1.3:.3g} A, Vds ≥ {r['v_sw']:g} V（留 20–30% 余量）"],
+            ["整流管(异步)", f"I ≥ {r['isat_req_a']/1.3:.3g} A, Vr ≥ {r['v_sw']:g} V"],
+            ["反馈分压", f"Rtop={r['rtop_k']:g} kΩ, Rbot={r['rbot_k']:g} kΩ（{r['vout_set']:.4g} V）" if r["rtop_k"] is not None else "待核对反馈结构"],
         ]
         out.append(table(["元件", "需求/建议"], rec_rows))
-        if res.get("notes"):
-            out.append("\n说明: " + "；".join(res["notes"]))
+    if res.get("notes"):
+        out.append("\n说明: " + "；".join(res["notes"]))
 
     out.append("\n[3] 设计检查")
     rows = [[c["status"].upper(), c["item"], c["detail"]] for c in res["checks"]]
@@ -588,7 +634,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ripple-mv", dest="ripple_mv", type=float, help="输出纹波预算 mV")
     ap.add_argument("--esr-mohm", dest="esr_mohm", type=float, help="输出电容 ESR mΩ（默认 5）")
     ap.add_argument("--cout-uf", dest="cout_uf", type=float, help="输出电容 µF（有效值；不给则按纹波需求取标准值）")
-    ap.add_argument("--eff", type=float, help="效率估计（boost/IBB 计算输入电流用；默认 0.9）")
+    ap.add_argument("--eff", type=float, help="效率估计（boost/IBB 折算剩余损耗，若已含 Vf 请设 Vf=0，默认 0.9）")
     ap.add_argument("--diode-vf", dest="diode_vf", type=float, help="非同步整流二极管压降 V（可选）")
     ap.add_argument("--step-a", dest="step_a", type=float, help="负载阶跃 ΔI（A）")
     ap.add_argument("--dv-tran-mv", dest="dv_tran_mv", type=float, help="瞬态电压预算 mV")
@@ -597,33 +643,99 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rbot-kohm", dest="rbot_kohm", type=float, help="反馈下电阻 kΩ（默认 10）")
     ap.add_argument("--ploss-w", dest="ploss_w", type=float, help="已知总损耗 W（用于热检查）")
     ap.add_argument("--rth-ja", dest="rth_ja", type=float, help="封装热阻 °C/W")
-    ap.add_argument("--ta-c", dest="ta_c", type=float, help="环境温度 °C（默认 25）")
+    ap.add_argument("--ta-c", "--ta", dest="ta_c", type=float, help="环境温度 °C（默认 25）")
     ap.add_argument("--tj-max", dest="tj_max", type=float, help="最高结温 °C（默认 125）")
     ap.add_argument("--iq-ma", dest="iq_ma", type=float, help="静态电流 mA（LDO 默认 0.05）")
     ap.add_argument("--dropout-mv", dest="dropout_mv", type=float, help="LDO 压差 mV（默认 200）")
+    ap.add_argument("--ton-min-ns", type=float, help="器件最小导通时间 ns")
+    ap.add_argument("--toff-min-ns", type=float, help="器件最小关断时间 ns")
+    ap.add_argument("--ilim-min", type=float, help="峰值限流保证下限 A，不适用谷值限流")
+    ap.add_argument("--ilim-max", type=float, help="峰值限流上限 A，与 Isat 比较")
     ap.add_argument("--json", dest="json_out", help="结果输出 JSON 文件")
     return ap
+
+
+def calculate(cfg: dict) -> dict:
+    """同一组 L/C 在最低、标称和最高 Vin 下复算，返回标称结果与各角点。"""
+    cfg = dict(cfg)
+    known = {a.dest for a in build_parser()._actions} - {"help", "design", "json_out"}
+    for k, v in cfg.items():
+        if k not in known:
+            raise SystemExit(f"未知设计字段 {k}，请检查拼写和单位")
+        if k == "topology":
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise SystemExit(f"{k} 必须为有限数值")
+        if k in ("ta_c", "tj_max"):
+            continue
+        zero_ok = k in ("esr_mohm", "diode_vf", "iq_ma", "dropout_mv", "ploss_w")
+        if v < 0 or (v == 0 and not zero_ok):
+            raise SystemExit(f"{k} 超出有效范围")
+    if cfg.get("eff", 1) > 1:
+        raise SystemExit("eff 请使用 (0,1] 小数")
+    if cfg.get("ilim_min", 0) > cfg.get("ilim_max", math.inf):
+        raise SystemExit("ilim_min 不能大于 ilim_max")
+    if "dv_tran_mv" in cfg and "step_a" not in cfg:
+        raise SystemExit("给出瞬态预算时需要 step_a")
+    nom, vo, topo = cfg["vin"], cfg["vout"], cfg["topology"]
+    lo, hi = cfg.get("vin_min", nom), cfg.get("vin_max", nom)
+    if not lo <= nom <= hi:
+        raise SystemExit("需满足 vin_min ≤ vin ≤ vin_max")
+    if (topo in ("buck", "ldo") and lo <= vo) or (topo == "boost" and hi >= vo):
+        reason = f"{topo} 无法覆盖 Vin={lo:g}…{hi:g} V 至 {vo:g} V，检查升降压或旁路需求"
+        return dict(tool="smps_design", schema_version="1.0", topology=topo, inputs=cfg,
+                    checks=[dict(status="fail", item="拓扑可行性", detail=reason)],
+                    notes=[], rows=[], result={}, recommendations={}, corners=[], overall="FAIL")
+    if topo == "ldo":
+        res = design_ldo(cfg)
+    else:
+        cfg.setdefault("fsw", 500)
+        points = sorted(set((lo, nom, hi)))
+        if len(points) == 1:
+            res = design_smps(cfg)
+        else:
+            def evaluate(v, **overrides):
+                local = dict(cfg, vin=v, **overrides)
+                local.pop("vin_min", None)
+                local.pop("vin_max", None)
+                return design_smps(local)
+            inductance = cfg.get("l_uh") or max(evaluate(v)["result"]["L_uh"] for v in points)
+            cap = cfg.get("cout_uf") or max(evaluate(v, l_uh=inductance)["cout_uf"] for v in points)
+            runs = [evaluate(v, l_uh=inductance, cout_uf=cap) for v in points]
+            res = runs[points.index(nom)]
+            res["inputs"] = cfg
+            if not any(k in cfg for k in ("cout_uf", "ripple_mv", "step_a")):
+                res["assumptions"]["cout_placeholder"] = True
+                res["notes"].append("Cout=47 µF 仅为占位值，暂不据此判断纹波是否满足。")
+            res["notes"].append("角点共用 L 和有效 Cout。主表为标称值，选型须查看各点最大应力。只查离散点。")
+            res["corners"] = [dict(vin=v, **r["result"], checks=list(r["checks"])) for v, r in zip(points, runs)]
+            for v, r in zip(points, runs):
+                if v != nom:
+                    for c in r["checks"]:
+                        if c["status"] != "ok":
+                            add_check(res["checks"], c["status"], c["item"], f"[Vin={v:g} V] " + c["detail"])
+            res["recommendations"]["isat_meets_steady_target"] = all(r["recommendations"]["isat_meets_steady_target"] for r in runs)
+            for k in ("cin_vrating_min", "v_sw", "isat_req_a", "irms_a", "cin_rms_a", "cout_rms_a",
+                      "i_sw_rms_a", "i_rect_rms_a", "l_req_uh", "cout_req_uf", "cout_req_tran_uf"):
+                res["recommendations"][k] = max((r["recommendations"][k] for r in runs
+                                                 if r["recommendations"][k] is not None), default=None)
+    res["overall"] = ("FAIL" if any(c["status"] == "fail" for c in res["checks"]) else
+                      "WARN" if any(c["status"] == "warn" for c in res["checks"]) else "PASS")
+    return res
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.design and args.json_out and Path(args.design).resolve() == Path(args.json_out).resolve():
+        ap.error("输入配置与结果文件不能相同")
     cfg = get_cfg(args)
     if not cfg.get("topology"):
         ap.error("需要 --topology 或在 --design JSON 中给出 topology")
-    topo = cfg["topology"]
-    if topo == "ldo":
-        for k in ("vin", "vout", "iout"):
-            if cfg.get(k) is None:
-                ap.error(f"LDO 需要 --{k}")
-        res = design_ldo(cfg)
-    else:
-        for k in ("vin", "vout", "iout"):
-            if cfg.get(k) is None:
-                ap.error(f"{topo} 需要 --{k}")
-        if cfg.get("fsw") is None:
-            cfg["fsw"] = 500
-        res = design_smps(cfg)
+    for k in ("vin", "vout", "iout"):
+        if cfg.get(k) is None:
+            ap.error(f"需要 --{k}")
+    res = calculate(cfg)
     print(render(res))
     if args.json_out:
         out = Path(args.json_out)

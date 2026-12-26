@@ -77,7 +77,7 @@
       "v_in_min": 3.2,
       "v_in_max": 3.4,
       "i_max": 0.5,
-      "efficiency": {"light": 0.53, "nom": 0.55, "peak": 0.55},
+      "dropout_mv": 250,
       "iq_ma": 0.03,
       "rth_ja": 80.0,
       "tj_max": 125.0,
